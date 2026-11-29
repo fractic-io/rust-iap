@@ -5,7 +5,7 @@ use chrono::{DateTime, Utc};
 use serde::Deserialize;
 use serde_repr::Deserialize_repr;
 
-use crate::data::models::app_store_server_api::common::Environment;
+use crate::internal::rsc::iap::data::models::app_store_server_api::common::Environment;
 
 type AppleIdType = u64;
 type JWSTransaction = String;
