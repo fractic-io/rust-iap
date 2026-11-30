@@ -8,8 +8,8 @@ crate. `IapCtxView` carries the credentials. Library layout:
 `src/impl/mod.rs` gates `impl/domain/{entities,repositories}`,
 `impl/data/{datasources,models/<vendor api>,repositories}` and
 `impl/exports`; plus `constants.rs`, `context.rs`, `errors.rs`, `util.rs`.
-`res/trust/` holds the Apple root and WWDR certificates embedded for JWS
-verification.
+`res/trust/` holds the one certificate Apple's JWS chains are trusted under,
+Apple Root CA G3.
 
 Flow: `IapUtil::from_context` / `from_values` builds an `IapRepositoryImpl`
 wiring the Apple and Google datasources; `verify_and_get_details` →
