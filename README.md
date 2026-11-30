@@ -94,13 +94,14 @@ let iap = IapUtil::from_values(
 
 ## Google credentials
 
-The crate calls the Google Play Developer API as a service account, without a
-service-account key: it proves the AWS identity the process runs as (the
-default AWS credential chain, so a Lambda's execution role) to Google through
-[workload identity
-federation](https://cloud.google.com/iam/docs/workload-identity-federation-with-other-clouds)
-and asks for a short-lived token of the service account. The AWS region must be
-set in the environment. On the Google side this takes:
+The crate calls the Google Play Developer API as a service account, and holds
+no key for it. It proves to Google which AWS identity the process runs as,
+through [workload identity
+federation](https://cloud.google.com/iam/docs/workload-identity-federation-with-other-clouds),
+and receives a short-lived token of the service account. The AWS identity comes
+from the default AWS credential chain, which in a Lambda function is its
+execution role, and the AWS region must be set in the environment. On the
+Google side this takes:
 
 * A workload identity pool with an AWS provider for the AWS account. Its full
   resource name is the audience

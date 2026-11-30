@@ -29,13 +29,8 @@ use crate::internal::{
     rsc::iap::domain::repositories::iap_repository::GoogleWorkloadIdentityError,
 };
 
-// Definitions.
+// Public interface.
 // ----------------------------------------------------------------------------
-
-/// A cached token is replaced once less than this is left of its lifetime, so
-/// that a token handed out is still valid when the call that carries it
-/// arrives.
-const MIN_REMAINING_LIFETIME: TimeDelta = TimeDelta::minutes(5);
 
 #[async_trait]
 pub(crate) trait GoogleWorkloadIdentityDatasource: Send + Sync {
@@ -55,15 +50,6 @@ pub(crate) struct GoogleWorkloadIdentityDatasourceImpl {
     iam_credentials_url: String,
     cached: Mutex<Option<AccessToken>>,
 }
-
-#[derive(Clone)]
-struct AccessToken {
-    token: String,
-    expire_time: DateTime<Utc>,
-}
-
-// Public interface.
-// ----------------------------------------------------------------------------
 
 #[async_trait]
 impl GoogleWorkloadIdentityDatasource for GoogleWorkloadIdentityDatasourceImpl {
@@ -103,6 +89,17 @@ impl GoogleWorkloadIdentityDatasourceImpl {
 
 // Internal: Token steps.
 // ----------------------------------------------------------------------------
+
+/// A cached token is replaced once less than this is left of its lifetime, so
+/// that a token handed out is still valid when the call that carries it
+/// arrives.
+const MIN_REMAINING_LIFETIME: TimeDelta = TimeDelta::minutes(5);
+
+#[derive(Clone)]
+struct AccessToken {
+    token: String,
+    expire_time: DateTime<Utc>,
+}
 
 impl GoogleWorkloadIdentityDatasourceImpl {
     fn cached(&self) -> Option<AccessToken> {
