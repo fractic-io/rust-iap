@@ -26,6 +26,27 @@
 
 ## Security
 
+- A server notification is a hint that a purchase changed, not the record of
+  the change. Its signature is checked, but what `parse_*_notification`
+  returns is built from the store's API answer for that purchase, so that a
+  forged or replayed notification cannot revoke or extend an entitlement:
+  - Apple refund / revoke: the transaction (Get Transaction Info) must carry
+    a revocation date.
+  - Apple subscription events: the status from Get All Subscription Statuses
+    must fit the event (expired, billing retry or revoked for an end; active
+    or grace period for a renewal), and expiry comes from the latest
+    transaction there, not from the notification.
+  - Google subscription events and voided subscriptions:
+    `purchases.subscriptionsv2` must show the subscription entitled for a
+    renewal, and paused, on hold or fully expired for an end.
+  - Google voided one-time purchase: `purchases.productsv2` (which needs only
+    the token) must show it cancelled, or refunded in part.
+
+  A notification the store does not bear out fails with
+  `NotificationNotConfirmedByStore`. A genuine one that arrives before the
+  store's record changed fails the same way and passes when the store sends
+  it again.
+
 - Google RTDN is validated against the global JWK set (`GOOGLE_JWK_URL`),
   which rotates every few hours.
 - Apple's JWS verification needs an OAuth 2.0 bearer token with scope

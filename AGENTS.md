@@ -11,16 +11,17 @@ key. Layout: `src/_.rs` is the module map; `cfg/` holds the context view and
 constants; `rsc/iap` is the one resource, with `domain/{entities,repositories}`
 (the `IapRepository` trait, its errors and the `IapUtil` handle) and
 `data/{datasources,models/<vendor api>,repositories_impl}`; `hdr/` is the
-public surface that `lib.rs` re-exports. `res/trust/` holds the Apple root and
-WWDR certificates embedded for JWS verification.
+public surface that `lib.rs` re-exports. `res/trust/` holds the one
+certificate Apple's JWS chains are trusted under, Apple Root CA G3.
 
 Flow: `IapUtil::from_context` / `from_values` builds an `IapRepositoryImpl`
 wiring the Apple and Google datasources; `verify_and_get_details` →
 `IapRepository` → datasource (`app_store_server_api` /
 `google_play_developer_api`) → raw JSON / JWS models → `IapDetails<T>`;
-`parse_*_notification` validates the signature (Google JWK set, Apple
-OAuth → JWS) → `IapUpdateNotification`; `consume` delegates to Google Play,
-a no-op for Apple by contract.
+`parse_*_notification` validates the signature (Google JWK set, Apple JWS), then
+reads the purchase from the store's API and builds the `IapUpdateNotification`
+from that answer (`_/domain_knowledge.md`, "Security"); `consume` delegates to
+Google Play, a no-op for Apple by contract.
 
 - Keep `cargo clippy --all-targets --all-features -- -D warnings` clean.
 - A new platform is a datasource module implementing the HTTP contract,

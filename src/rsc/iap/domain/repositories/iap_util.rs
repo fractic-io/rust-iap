@@ -53,8 +53,12 @@ impl IapUtil {
     /// Verify the notification authenticity (signed by Apple), and parse body
     /// into a generic update notification.
     ///
-    /// NOTE: To verify Apple's signature, this function calls out to Apple's
-    /// OAuth endpoint.
+    /// The notification only says which purchase changed. What the returned
+    /// notification reports about the purchase is read from the App Store
+    /// Server API, and the call fails with `NotificationNotConfirmedByStore`
+    /// when the store's record does not show the reported change (a refund of
+    /// a transaction that is not revoked, the end of a subscription that is
+    /// still active).
     pub async fn parse_apple_notification(
         &self,
         body: &str,
@@ -64,6 +68,11 @@ impl IapUtil {
 
     /// Verify the notification authenticity (signed by Google), and parse body
     /// into a generic update notification.
+    ///
+    /// The notification only says which purchase changed. What the returned
+    /// notification reports about the purchase is read from the Google Play
+    /// Developer API, and the call fails with `NotificationNotConfirmedByStore`
+    /// when the store's record does not show the reported change.
     ///
     /// NOTE: To verify Google's signature, this function calls out to Google's
     /// OAuth endpoint.
