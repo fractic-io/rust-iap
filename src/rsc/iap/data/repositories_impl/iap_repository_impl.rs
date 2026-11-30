@@ -335,9 +335,7 @@ impl<U: IapTypeSpecificDetails> IapDetails<U> {
                 || m.subscription_state == gs::SubscriptionState::SubscriptionStateOnHold
                 || m.subscription_state == gs::SubscriptionState::SubscriptionStateCanceled
                 || m.subscription_state == gs::SubscriptionState::SubscriptionStateInGracePeriod)
-                && m.line_items
-                    .iter()
-                    .any(|li| li.expiry_time > chrono::Utc::now()),
+                && m.expires_in_future(),
             is_sandbox: m.test_purchase.is_some(),
             is_finalized_by_client: match m.acknowledgement_state {
                 gs::AcknowledgementState::AcknowledgementStateAcknowledged => Known(true),
