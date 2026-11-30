@@ -20,11 +20,11 @@ openssl = "^0.10.68"
 percent-encoding = "^2.3.1"
 reqwest = { version = "^0.13.4", default-features = false, features = ["rustls", "json"] }
 rust_iso3166 = "^0.1.13"
-x509-parser = "^0.18.0"
 serde = { version = "^1.0.203", features = ["derive"] }
 serde_json = "^1.0.117"
 serde_repr = "^0.1.19"
 serde_with = { version = "^3.11.0", features = ["chrono"] }
+x509-parser = "^0.18.0"
 
 [lints.clippy]
 # Constructing a ServerError reports it, so a fallback must be built only when it is taken.
