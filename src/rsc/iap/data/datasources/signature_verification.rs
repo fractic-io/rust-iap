@@ -16,13 +16,18 @@ use openssl::{
 use serde::de::DeserializeOwned;
 use x509_parser::parse_x509_certificate;
 
-use crate::{
-    constants::{APPLE_OID_RECEIPT_SIGNING_LEAF, APPLE_OID_WWDR_INTERMEDIATE, GOOGLE_JWK_URL},
-    errors::{InvalidAppleSignature, InvalidGoogleSignature, InvalidJws},
+use crate::internal::{
+    cfg::{APPLE_OID_RECEIPT_SIGNING_LEAF, APPLE_OID_WWDR_INTERMEDIATE, GOOGLE_JWK_URL},
+    rsc::iap::domain::repositories::iap_repository::{
+        InvalidAppleSignature, InvalidGoogleSignature, InvalidJws,
+    },
 };
 
-static APPLE_TRUST_STORE: Lazy<Result<X509Store, ErrorStack>> =
-    Lazy::new(|| trust_store(include_bytes!("../../../../res/trust/AppleRootCA-G3.cer")));
+static APPLE_TRUST_STORE: Lazy<Result<X509Store, ErrorStack>> = Lazy::new(|| {
+    trust_store(include_bytes!(
+        "../../../../../res/trust/AppleRootCA-G3.cer"
+    ))
+});
 
 static GOOGLE_JWK_VERIFIER: Lazy<RemoteJwksVerifier> = Lazy::new(|| {
     RemoteJwksVerifier::new(GOOGLE_JWK_URL.to_owned(), None, Duration::from_secs(300))

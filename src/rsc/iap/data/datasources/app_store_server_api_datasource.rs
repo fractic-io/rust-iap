@@ -3,16 +3,18 @@ use fractic_server_error::ServerError;
 use reqwest::header::AUTHORIZATION;
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 
-use crate::{
-    data::{
-        datasources::utils::validate_and_parse_apple_jws,
+use crate::internal::{
+    rsc::iap::data::{
+        datasources::signature_verification::validate_and_parse_apple_jws,
         models::app_store_server_api::{
             jws_transaction_decoded_payload_model::JwsTransactionDecodedPayloadModel,
             send_test_notification_response::SendTestNotificationResponse,
             transaction_info_response_model::TransactionInfoResponseModel,
         },
     },
-    errors::{AppStoreServerApiError, AppStoreServerApiKeyInvalid},
+    rsc::iap::domain::repositories::iap_repository::{
+        AppStoreServerApiError, AppStoreServerApiKeyInvalid,
+    },
 };
 
 #[derive(Debug, Clone, Copy)]

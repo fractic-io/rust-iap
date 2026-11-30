@@ -1,8 +1,8 @@
 use async_trait::async_trait;
 use fractic_server_error::ServerError;
 
-use crate::{
-    data::{
+use crate::internal::{
+    rsc::iap::data::{
         datasources::{
             app_store_server_api_datasource::{
                 AppStoreServerApiDatasource, AppStoreServerApiDatasourceImpl,
@@ -27,7 +27,11 @@ use crate::{
             },
         },
     },
-    domain::{
+    rsc::iap::domain::repositories::iap_repository::{
+        AppStoreServerApiInvalidResponse, GoogleCloudRtdnNotificationParseError,
+        GooglePlayDeveloperApiInvalidResponse, NotActive,
+    },
+    rsc::iap::domain::{
         entities::{
             iap_details::{
                 ConsumableDetails, IapDetails, IapTypeSpecificDetails, MaybeKnown,
@@ -43,10 +47,6 @@ use crate::{
             },
         },
         repositories::iap_repository::{IapRepository, TypedProductId},
-    },
-    errors::{
-        AppStoreServerApiInvalidResponse, GoogleCloudRtdnNotificationParseError,
-        GooglePlayDeveloperApiInvalidResponse, NotActive,
     },
 };
 

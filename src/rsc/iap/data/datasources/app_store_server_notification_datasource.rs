@@ -1,9 +1,9 @@
 use async_trait::async_trait;
 use fractic_server_error::ServerError;
 
-use crate::{
-    data::{
-        datasources::utils::validate_and_parse_apple_jws,
+use crate::internal::{
+    rsc::iap::data::{
+        datasources::signature_verification::validate_and_parse_apple_jws,
         models::{
             app_store_server_api::{
                 jws_renewal_info_decoded_payload_model::JwsRenewalInfoDecodedPayloadModel,
@@ -15,7 +15,7 @@ use crate::{
             },
         },
     },
-    errors::AppStoreServerNotificationParseError,
+    rsc::iap::domain::repositories::iap_repository::AppStoreServerNotificationParseError,
 };
 
 #[async_trait]

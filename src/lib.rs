@@ -1,11 +1,5 @@
-mod r#impl;
-pub(crate) use r#impl::data;
-pub(crate) use r#impl::domain;
-pub use r#impl::exports::*;
+#[path = "_.rs"]
+mod internal;
 
-pub mod constants;
-mod context;
-pub mod errors;
-pub mod util;
-
-pub use context::*;
+pub use internal::cfg::context::*;
+pub use internal::hdr::*;
