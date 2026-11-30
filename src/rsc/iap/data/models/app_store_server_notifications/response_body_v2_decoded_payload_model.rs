@@ -446,7 +446,7 @@ pub enum ConsumptionRequestReason {
     Unknown(String),
 }
 
-#[derive(Debug, Deserialize_repr)]
+#[derive(Debug, Clone, Copy, PartialEq, Deserialize_repr)]
 #[repr(u8)]
 pub enum SubscriptionStatus {
     /// The auto-renewable subscription is active.

@@ -25,3 +25,6 @@ yup-oauth2 = "^11.0.0"
 [lints.clippy]
 # Constructing a ServerError reports it, so a fallback must be built only when it is taken.
 or_fun_call = "warn"
+
+[dev-dependencies]
+tokio = { version = "^1", features = ["macros", "rt"] }

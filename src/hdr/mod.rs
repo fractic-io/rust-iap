@@ -8,7 +8,7 @@ pub mod errors {
         AppStoreServerNotificationParseError, GoogleCloudRtdnNotificationParseError,
         GooglePlayDeveloperApiError, GooglePlayDeveloperApiInvalidResponse,
         GooglePlayDeveloperApiKeyInvalid, InvalidAppleSignature, InvalidGoogleSignature,
-        InvalidJws, NotActive,
+        InvalidJws, NotActive, NotificationNotConfirmedByStore,
     };
 }
 
