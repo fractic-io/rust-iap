@@ -1,4 +1,7 @@
-#![allow(dead_code)]
+#![allow(
+    dead_code,
+    reason = "mirrors Pub/Sub push messages in full; the crate reads only some fields"
+)]
 
 use std::collections::HashMap;
 

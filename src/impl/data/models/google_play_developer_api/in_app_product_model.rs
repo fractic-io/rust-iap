@@ -1,4 +1,7 @@
-#![allow(dead_code)]
+#![allow(
+    dead_code,
+    reason = "mirrors the Google Play Developer API in full; the crate reads only some fields"
+)]
 
 use std::collections::HashMap;
 

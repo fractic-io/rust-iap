@@ -1,4 +1,7 @@
-#![allow(dead_code)]
+#![allow(
+    dead_code,
+    reason = "mirrors App Store Server Notifications V2 in full; the crate reads only some fields"
+)]
 
 use chrono::serde::ts_milliseconds;
 use chrono::{DateTime, Utc};

@@ -1,8 +1,4 @@
-#![allow(dead_code)]
-
 use serde::Deserialize;
-
-type JWSTransaction = String;
 
 /// Data structure returned by the App Store Server API when requesting a test
 /// S2S notification.

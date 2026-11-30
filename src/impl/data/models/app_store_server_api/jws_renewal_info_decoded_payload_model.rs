@@ -1,4 +1,7 @@
-#![allow(dead_code)]
+#![allow(
+    dead_code,
+    reason = "mirrors the App Store Server API in full; the crate reads only some fields"
+)]
 
 use chrono::{
     serde::{ts_milliseconds, ts_milliseconds_option},
