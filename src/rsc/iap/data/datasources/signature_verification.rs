@@ -317,6 +317,17 @@ mod tests {
         );
     }
 
+    /// `APPLE_SIGNED_PAYLOAD` names a file holding a payload Apple signed,
+    /// such as the `signedPayload` of a requested test notification.
+    #[test]
+    #[ignore = "needs a payload signed by Apple"]
+    fn accepts_a_payload_signed_by_apple() {
+        let jws = std::fs::read_to_string(std::env::var("APPLE_SIGNED_PAYLOAD").unwrap()).unwrap();
+        let store = APPLE_TRUST_STORE.as_ref().unwrap();
+        let payload: Value = validate_and_parse_jws(jws.trim(), "aud", store).unwrap();
+        assert!(payload.get("notificationType").is_some());
+    }
+
     #[test]
     fn rejects_a_chain_under_another_root() {
         let (s, other) = (app_store_signed(), app_store_signed());
