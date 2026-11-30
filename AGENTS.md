@@ -4,10 +4,12 @@ Stateless in-app-purchase verification for Apple (App Store Server API and
 server notifications, JWS) and Google (Play Developer API, RTDN
 notifications). `IapUtil` is the only public touchpoint and returns domain
 `IapDetails` / `IapUpdateNotification`; vendor structs never leave the
-crate. `IapCtxView` carries the credentials. Layout: `src/_.rs` is the module
-map; `cfg/` holds the context view and constants; `rsc/iap` is the one
-resource, with `domain/{entities,repositories}` (the `IapRepository` trait,
-its errors and the `IapUtil` handle) and
+crate. `IapCtxView` carries the Apple credentials and names the Google service
+account, whose tokens come from workload identity federation with the
+process's AWS identity (`google_workload_identity_datasource`), never from a
+key. Layout: `src/_.rs` is the module map; `cfg/` holds the context view and
+constants; `rsc/iap` is the one resource, with `domain/{entities,repositories}`
+(the `IapRepository` trait, its errors and the `IapUtil` handle) and
 `data/{datasources,models/<vendor api>,repositories_impl}`; `hdr/` is the
 public surface that `lib.rs` re-exports. `res/trust/` holds the Apple root and
 WWDR certificates embedded for JWS verification.

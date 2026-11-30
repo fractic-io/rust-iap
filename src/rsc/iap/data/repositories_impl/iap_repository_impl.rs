@@ -218,7 +218,8 @@ impl IapRepositoryImpl {
         apple_api_key: &str,
         apple_key_id: &str,
         apple_issuer_id: &str,
-        google_api_key: &str,
+        google_workload_identity_audience: &str,
+        google_service_account: &str,
     ) -> Result<Self, ServerError> {
         let application_id = application_id.into();
         let expected_aud = expected_aud.into();
@@ -235,9 +236,10 @@ impl IapRepositoryImpl {
                 expected_aud.clone(),
             ),
             google_play_developer_api_datasource: GooglePlayDeveloperApiDatasourceImpl::new(
-                google_api_key,
+                google_workload_identity_audience,
+                google_service_account,
             )
-            .await?,
+            .await,
             google_cloud_rtdn_notification_datasource:
                 GoogleCloudRtdnNotificationDatasourceImpl::new(expected_aud),
             application_id,
