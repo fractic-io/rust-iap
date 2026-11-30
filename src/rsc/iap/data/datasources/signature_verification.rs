@@ -68,7 +68,7 @@ pub(crate) async fn validate_google_header(
     Ok(())
 }
 
-// Apple JWS.
+// Internal: Apple JWS.
 // ----------------------------------------------------------------------------
 
 /// A store that trusts the one given root certificate (DER).

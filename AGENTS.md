@@ -25,7 +25,7 @@ Google Play, a no-op for Apple by contract.
 - A new platform is a datasource module implementing the HTTP contract,
   extensions to `TypedProductId` and the domain entities if new concepts
   arise, and a thin adapter in `IapRepositoryImpl`; `IapUtil` stays stable.
-- Security-sensitive: verify signatures with the embedded trust roots and
+- Security-sensitive: verify signatures with the embedded trust root and
   the Google JWK set; never log tokens or receipts; secrets are never
   written to disk. Purchase history is the caller's business, not this
   crate's.
