@@ -145,6 +145,6 @@ pub trait IapRepository: Send + Sync {
 // Default implementation.
 // ----------------------------------------------------------------------------
 
-/// The implementation `IapUtil` forwards to. A type rather than a constructor
-/// returning `impl IapRepository`, because the util stores it in a field.
+/// The default implementation, named as a type so that it can be stored in a
+/// field: `IapRepository` has a generic method and cannot be used as `dyn`.
 pub(crate) type DefaultIapRepository = IapRepositoryImpl;
