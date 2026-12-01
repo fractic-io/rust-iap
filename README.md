@@ -24,11 +24,13 @@ use fractic_server_error::ServerError;
 //    The secret JSON must contain the keys shown below.
 define_ctx! {
     name: Ctx,
-    env {},
+    env {
+        GOOGLE_WORKLOAD_IDENTITY_AUDIENCE: String,
+        GOOGLE_SERVICE_ACCOUNT: String,
+    },
     secrets_fetch_region: SECRETS_REGION,
     secrets_fetch_id: SECRETS_ID,
     secrets {
-        GOOGLE_API_KEY: String,
         APPLE_API_KEY: String,
         APPLE_KEY_ID:  String,
         APPLE_ISSUER_ID: String,
@@ -83,9 +85,34 @@ let iap = IapUtil::from_values(
     "<apple_api_key>",
     "<apple_key_id>",
     "<apple_issuer_id>",
-    "<google_api_key>",
+    "<google_workload_identity_audience>",
+    "<google_service_account>",
 ).await?;
 ```
+
+---
+
+## Google credentials
+
+The crate calls the Google Play Developer API as a service account, and holds
+no key for it. It proves to Google which AWS identity the process runs as,
+through [workload identity
+federation](https://cloud.google.com/iam/docs/workload-identity-federation-with-other-clouds),
+and receives a short-lived token of the service account. The AWS identity comes
+from the default AWS credential chain, which in a Lambda function is its
+execution role, and the AWS region must be set in the environment. On the
+Google side this takes:
+
+* A workload identity pool with an AWS provider for the AWS account. Its full
+  resource name is the audience
+  (`//iam.googleapis.com/projects/<number>/locations/global/workloadIdentityPools/<pool>/providers/<provider>`).
+* An attribute mapping whose `google.subject` stays within Google's 127 bytes.
+  The default maps the whole assumed-role ARN, which is longer than that for
+  a typical Lambda role; `assertion.arn.extract('assumed-role/{role}/')` maps
+  the role name alone.
+* `roles/iam.workloadIdentityUser` on the service account for the pool's
+  identities, the IAM Service Account Credentials API enabled, and the service
+  account invited to the Play Console.
 
 ---
 

@@ -116,7 +116,8 @@ impl IapUtil {
                 ctx.apple_api_key(),
                 ctx.apple_key_id(),
                 ctx.apple_issuer_id(),
-                ctx.google_api_key(),
+                ctx.google_workload_identity_audience(),
+                ctx.google_service_account(),
             )
             .await?,
         })
@@ -128,7 +129,8 @@ impl IapUtil {
         apple_api_key: &str,
         apple_key_id: &str,
         apple_issuer_id: &str,
-        google_api_key: &str,
+        google_workload_identity_audience: &str,
+        google_service_account: &str,
     ) -> Result<Self, ServerError> {
         Ok(Self {
             iap_repository: IapRepositoryImpl::new(
@@ -137,7 +139,8 @@ impl IapUtil {
                 apple_api_key,
                 apple_key_id,
                 apple_issuer_id,
-                google_api_key,
+                google_workload_identity_audience,
+                google_service_account,
             )
             .await?,
         })

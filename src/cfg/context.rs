@@ -2,9 +2,11 @@ use fractic_context::define_ctx_view;
 
 define_ctx_view!(
     name: IapCtxView,
-    env {},
+    env {
+        GOOGLE_WORKLOAD_IDENTITY_AUDIENCE: String,
+        GOOGLE_SERVICE_ACCOUNT: String,
+    },
     secrets {
-        GOOGLE_API_KEY: String,
         APPLE_API_KEY: String,
         APPLE_KEY_ID: String,
         APPLE_ISSUER_ID: String,

@@ -4,17 +4,17 @@ use async_trait::async_trait;
 use fractic_server_error::ServerError;
 use reqwest::header::{AUTHORIZATION, CONTENT_LENGTH};
 use serde::de::DeserializeOwned;
-use yup_oauth2::{parse_service_account_key, ServiceAccountAuthenticator};
 
 use crate::internal::{
+    rsc::iap::data::datasources::google_workload_identity_datasource::{
+        GoogleWorkloadIdentityDatasource, GoogleWorkloadIdentityDatasourceImpl,
+    },
     rsc::iap::data::models::google_play_developer_api::{
         in_app_product_model::InAppProductModel, product_purchase_model::ProductPurchaseModel,
         product_purchase_v2_model::ProductPurchaseV2Model,
         subscription_purchase_v2_model::SubscriptionPurchaseV2Model,
     },
-    rsc::iap::domain::repositories::iap_repository::{
-        GooglePlayDeveloperApiError, GooglePlayDeveloperApiKeyInvalid,
-    },
+    rsc::iap::domain::repositories::iap_repository::GooglePlayDeveloperApiError,
 };
 
 #[derive(Debug, Clone, Copy)]
@@ -105,12 +105,19 @@ pub(crate) trait GooglePlayDeveloperApiDatasource: Send + Sync {
     ) -> Result<(), ServerError>;
 }
 
-pub(crate) struct GooglePlayDeveloperApiDatasourceImpl {
-    access_token: String,
+pub(crate) struct GooglePlayDeveloperApiDatasourceImpl<
+    DS = GoogleWorkloadIdentityDatasourceImpl, // Default.
+> where
+    DS: GoogleWorkloadIdentityDatasource,
+{
+    google_workload_identity_datasource: DS,
 }
 
 #[async_trait]
-impl GooglePlayDeveloperApiDatasource for GooglePlayDeveloperApiDatasourceImpl {
+impl<DS> GooglePlayDeveloperApiDatasource for GooglePlayDeveloperApiDatasourceImpl<DS>
+where
+    DS: GoogleWorkloadIdentityDatasource,
+{
     async fn get_product_purchase(
         &self,
         package_name: &str,
@@ -168,48 +175,24 @@ impl GooglePlayDeveloperApiDatasource for GooglePlayDeveloperApiDatasourceImpl {
 }
 
 impl GooglePlayDeveloperApiDatasourceImpl {
-    pub(crate) async fn new(api_key: &str) -> Result<Self, ServerError> {
-        Ok(Self {
-            access_token: Self::build_access_token(api_key).await?,
-        })
-    }
-
-    async fn build_access_token(api_key: &str) -> Result<String, ServerError> {
-        let key = parse_service_account_key(api_key).map_err(|e| {
-            GooglePlayDeveloperApiKeyInvalid::with_debug(
-                "Google Play API key could not be parsed",
-                &e,
+    pub(crate) async fn new(
+        google_workload_identity_audience: &str,
+        google_service_account: &str,
+    ) -> Self {
+        Self {
+            google_workload_identity_datasource: GoogleWorkloadIdentityDatasourceImpl::new(
+                google_workload_identity_audience,
+                google_service_account,
             )
-        })?;
-        let authenticator = ServiceAccountAuthenticator::builder(key)
-            .build()
-            .await
-            .map_err(|e| {
-                GooglePlayDeveloperApiKeyInvalid::with_debug(
-                    "Google Play API service account authenticator could not be built",
-                    &e,
-                )
-            })?;
-
-        let scopes = &["https://www.googleapis.com/auth/androidpublisher"];
-        Ok(authenticator
-            .token(scopes)
-            .await
-            .map_err(|e| {
-                GooglePlayDeveloperApiKeyInvalid::with_debug(
-                    "Google Play API service account token could not be built",
-                    &e,
-                )
-            })?
-            .token()
-            .ok_or_else(|| {
-                GooglePlayDeveloperApiKeyInvalid::new(
-                    "Google Play API service account token is empty",
-                )
-            })?
-            .to_string())
+            .await,
+        }
     }
+}
 
+impl<DS> GooglePlayDeveloperApiDatasourceImpl<DS>
+where
+    DS: GoogleWorkloadIdentityDatasource,
+{
     async fn callout<T: DeserializeOwned + 'static>(
         &self,
         url: &str,
@@ -221,8 +204,12 @@ impl GooglePlayDeveloperApiDatasourceImpl {
             Method::Post => client.post(url),
             Method::Get => client.get(url),
         };
+        let access_token = self
+            .google_workload_identity_datasource
+            .access_token()
+            .await?;
         let response = builder
-            .header(AUTHORIZATION, format!("Bearer {}", self.access_token))
+            .header(AUTHORIZATION, format!("Bearer {access_token}"))
             .header(CONTENT_LENGTH, "0")
             .send()
             .await

@@ -23,12 +23,14 @@ define_sensitive_error!(
     "In-app-purchase exists, but is not currently valid / active."
 );
 
-// Google Play Developer API.
+// Google workload identity federation.
 define_internal_error!(
-    GooglePlayDeveloperApiKeyInvalid,
-    "Invalid Google Play Developer API key: {details}.",
-    { details: &str }
+    GoogleWorkloadIdentityError,
+    "Error getting a Google access token by workload identity federation ({step}): {details}.",
+    { step: &str, details: &str }
 );
+
+// Google Play Developer API.
 define_internal_error!(
     GooglePlayDeveloperApiError,
     "Error calling Google Play Developer API '{function_name}': {details}.",
