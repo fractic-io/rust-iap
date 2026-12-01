@@ -9,6 +9,7 @@ use yup_oauth2::{parse_service_account_key, ServiceAccountAuthenticator};
 use crate::internal::{
     rsc::iap::data::models::google_play_developer_api::{
         in_app_product_model::InAppProductModel, product_purchase_model::ProductPurchaseModel,
+        product_purchase_v2_model::ProductPurchaseV2Model,
         subscription_purchase_v2_model::SubscriptionPurchaseV2Model,
     },
     rsc::iap::domain::repositories::iap_repository::{
@@ -41,6 +42,21 @@ pub(crate) trait GooglePlayDeveloperApiDatasource: Send + Sync {
         product_id: &str,
         token: &str,
     ) -> Result<ProductPurchaseModel, ServerError>;
+
+    /// purchases.productsv2.getproductpurchasev2:
+    /// https://developers.google.com/android-publisher/api-ref/rest/v3/purchases.productsv2/getproductpurchasev2
+    ///
+    /// packageName:
+    ///   The package name of the application the inapp product was sold in (for
+    ///   example, 'com.some.thing').
+    /// token:
+    ///   The token provided to the user's device when the inapp product was
+    ///   purchased.
+    async fn get_product_purchase_v2(
+        &self,
+        package_name: &str,
+        token: &str,
+    ) -> Result<ProductPurchaseV2Model, ServerError>;
 
     /// purchases.subscriptionsv2.get:
     /// https://developers.google.com/android-publisher/api-ref/rest/v3/purchases.subscriptionsv2/get
@@ -104,6 +120,20 @@ impl GooglePlayDeveloperApiDatasource for GooglePlayDeveloperApiDatasourceImpl {
         let url = format!("https://androidpublisher.googleapis.com/androidpublisher/v3/applications/{package_name}/purchases/products/{product_id}/tokens/{token}");
         self.callout(&url, "purchases.products.get", Method::Get)
             .await
+    }
+
+    async fn get_product_purchase_v2(
+        &self,
+        package_name: &str,
+        token: &str,
+    ) -> Result<ProductPurchaseV2Model, ServerError> {
+        let url = format!("https://androidpublisher.googleapis.com/androidpublisher/v3/applications/{package_name}/purchases/productsv2/tokens/{token}");
+        self.callout(
+            &url,
+            "purchases.productsv2.getproductpurchasev2",
+            Method::Get,
+        )
+        .await
     }
 
     async fn get_subscription_purchase_v2(

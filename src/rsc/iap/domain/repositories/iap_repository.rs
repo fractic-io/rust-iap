@@ -70,6 +70,13 @@ define_internal_error!(
     "Error parsing App Store Server notification."
 );
 
+// Server notifications.
+define_sensitive_error!(
+    NotificationNotConfirmedByStore,
+    "The store's own record does not show what the notification reports ({details}).",
+    { details: &str }
+);
+
 // JWS / JWT decoding and signature verification.
 define_sensitive_error!(
     InvalidGoogleSignature,

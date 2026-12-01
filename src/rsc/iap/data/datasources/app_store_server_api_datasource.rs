@@ -6,10 +6,14 @@ use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use crate::internal::{
     rsc::iap::data::{
         datasources::signature_verification::validate_and_parse_apple_jws,
-        models::app_store_server_api::{
-            jws_transaction_decoded_payload_model::JwsTransactionDecodedPayloadModel,
-            send_test_notification_response::SendTestNotificationResponse,
-            transaction_info_response_model::TransactionInfoResponseModel,
+        models::{
+            app_store_server_api::{
+                jws_transaction_decoded_payload_model::JwsTransactionDecodedPayloadModel,
+                send_test_notification_response::SendTestNotificationResponse,
+                status_response_model::StatusResponseModel,
+                transaction_info_response_model::TransactionInfoResponseModel,
+            },
+            app_store_server_notifications::response_body_v2_decoded_payload_model::SubscriptionStatus,
         },
     },
     rsc::iap::domain::repositories::iap_repository::{
@@ -35,6 +39,19 @@ pub(crate) trait AppStoreServerApiDatasource: Send + Sync {
         &self,
         transaction_id: &str,
     ) -> Result<JwsTransactionDecodedPayloadModel, ServerError>;
+
+    /// Get All Subscription Statuses:
+    /// https://developer.apple.com/documentation/appstoreserverapi/get_all_subscription_statuses
+    ///
+    /// Returns the current status of the subscription that began with the
+    /// given transaction, and its most recent transaction.
+    ///
+    /// originalTransactionId:
+    ///   The original transaction identifier of the subscription.
+    async fn get_subscription_status(
+        &self,
+        original_transaction_id: &str,
+    ) -> Result<(SubscriptionStatus, JwsTransactionDecodedPayloadModel), ServerError>;
 
     /// Request a test notification from Apple.
     /// https://developer.apple.com/documentation/appstoreserverapi/request_a_test_notification
@@ -71,6 +88,42 @@ impl AppStoreServerApiDatasource for AppStoreServerApiDatasourceImpl {
             &self.expected_aud,
         )
         .await
+    }
+
+    async fn get_subscription_status(
+        &self,
+        original_transaction_id: &str,
+    ) -> Result<(SubscriptionStatus, JwsTransactionDecodedPayloadModel), ServerError> {
+        let production_url = format!(
+            "https://api.storekit.itunes.apple.com/inApps/v1/subscriptions/{original_transaction_id}"
+        );
+        let sandbox_url = format!(
+            "https://api.storekit-sandbox.itunes.apple.com/inApps/v1/subscriptions/{original_transaction_id}"
+        );
+        let response: StatusResponseModel = self
+            .callout_with_sandbox_fallback(
+                &production_url,
+                &sandbox_url,
+                "GetAllSubscriptionStatuses",
+                Method::Get,
+            )
+            .await?;
+        let subscription = response
+            .data
+            .into_iter()
+            .flat_map(|group| group.last_transactions)
+            .find(|item| item.original_transaction_id == original_transaction_id)
+            .ok_or_else(|| {
+                AppStoreServerApiError::new(
+                    "GetAllSubscriptionStatuses",
+                    "response does not contain the requested subscription",
+                )
+            })?;
+        Ok((
+            subscription.status,
+            validate_and_parse_apple_jws(&subscription.signed_transaction_info, &self.expected_aud)
+                .await?,
+        ))
     }
 
     async fn request_test_notification(&self, sandbox: bool) -> Result<String, ServerError> {
