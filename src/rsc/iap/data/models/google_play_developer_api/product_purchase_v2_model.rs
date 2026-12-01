@@ -1,5 +1,3 @@
-#![allow(dead_code)]
-
 use serde::Deserialize;
 
 /// Data structure returned by the Google Play Developer API when querying for a
@@ -17,9 +15,6 @@ pub(crate) struct ProductPurchaseV2Model {
     pub(crate) product_line_item: Vec<ProductLineItem>,
     /// Information about the purchase state of the purchase.
     pub(crate) purchase_state_context: PurchaseStateContext,
-    /// The order id associated with the purchase of the inapp product. May not
-    /// be set if there is no order associated with the purchase.
-    pub(crate) order_id: Option<String>,
 }
 
 /// Context about the purchase state.
@@ -51,8 +46,6 @@ pub(crate) enum PurchaseState {
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct ProductLineItem {
-    /// The purchased product ID (for example, 'monthly001').
-    pub(crate) product_id: String,
     /// The offer details for this item.
     pub(crate) product_offer_details: Option<ProductOfferDetails>,
 }
