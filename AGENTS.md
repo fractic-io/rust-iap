@@ -9,8 +9,8 @@ map; `cfg/` holds the context view and constants; `rsc/iap` is the one
 resource, with `domain/{entities,repositories}` (the `IapRepository` trait,
 its errors and the `IapUtil` handle) and
 `data/{datasources,models/<vendor api>,repositories_impl}`; `hdr/` is the
-public surface that `lib.rs` re-exports. `res/trust/` holds the Apple root and
-WWDR certificates embedded for JWS verification.
+public surface that `lib.rs` re-exports. `res/trust/` holds the one
+certificate Apple's JWS chains are trusted under, Apple Root CA G3.
 
 Flow: `IapUtil::from_context` / `from_values` builds an `IapRepositoryImpl`
 wiring the Apple and Google datasources; `verify_and_get_details` →
@@ -24,7 +24,7 @@ a no-op for Apple by contract.
 - A new platform is a datasource module implementing the HTTP contract,
   extensions to `TypedProductId` and the domain entities if new concepts
   arise, and a thin adapter in `IapRepositoryImpl`; `IapUtil` stays stable.
-- Security-sensitive: verify signatures with the embedded trust roots and
+- Security-sensitive: verify signatures with the embedded trust root and
   the Google JWK set; never log tokens or receipts; secrets are never
   written to disk. Purchase history is the caller's business, not this
   crate's.
