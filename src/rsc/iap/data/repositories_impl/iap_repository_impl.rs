@@ -1,0 +1,1515 @@
+use async_trait::async_trait;
+use fractic_server_error::ServerError;
+
+use crate::internal::{
+    rsc::iap::data::{
+        datasources::{
+            app_store_server_api_datasource::{
+                AppStoreServerApiDatasource, AppStoreServerApiDatasourceImpl,
+            },
+            app_store_server_notification_datasource::{
+                AppStoreServerNotificationDatasource, AppStoreServerNotificationDatasourceImpl,
+            },
+            google_cloud_rtdn_notification_datasource::{
+                GoogleCloudRtdnNotificationDatasource, GoogleCloudRtdnNotificationDatasourceImpl,
+            },
+            google_play_developer_api_datasource::{
+                GooglePlayDeveloperApiDatasource, GooglePlayDeveloperApiDatasourceImpl,
+            },
+        },
+        models::{
+            app_store_server_api::{self, jws_transaction_decoded_payload_model as at},
+            app_store_server_notifications::response_body_v2_decoded_payload_model as an,
+            google_cloud_rtdn_notifications::developer_notification_model as gn,
+            google_play_developer_api::{
+                in_app_product_model as gi, product_purchase_model as gp,
+                product_purchase_v2_model as gv, subscription_purchase_v2_model as gs,
+            },
+        },
+    },
+    rsc::iap::domain::repositories::iap_repository::{
+        AppStoreServerApiInvalidResponse, GoogleCloudRtdnNotificationParseError,
+        GooglePlayDeveloperApiInvalidResponse, NotActive, NotificationNotConfirmedByStore,
+    },
+    rsc::iap::domain::{
+        entities::{
+            iap_details::{
+                ConsumableDetails, IapDetails, IapTypeSpecificDetails, MaybeKnown,
+                NonConsumableDetails, PriceInfo, SubscriptionDetails,
+            },
+            iap_product_id::{
+                private::{_ProductIdType, IapProductId},
+                IapConsumableId, IapNonConsumableId, IapSubscriptionId,
+            },
+            iap_purchase_id::IapPurchaseId,
+            iap_update_notification::{
+                IapUpdateNotification, NotificationDetails, SubscriptionEndReason,
+            },
+        },
+        repositories::iap_repository::{IapRepository, TypedProductId},
+    },
+};
+
+use MaybeKnown::*;
+
+pub(crate) struct IapRepositoryImpl<
+    DS1 = AppStoreServerApiDatasourceImpl,           // Default.
+    DS2 = AppStoreServerNotificationDatasourceImpl,  // Default.
+    DS3 = GooglePlayDeveloperApiDatasourceImpl,      // Default.
+    DS4 = GoogleCloudRtdnNotificationDatasourceImpl, // Default.
+> where
+    DS1: AppStoreServerApiDatasource,
+    DS2: AppStoreServerNotificationDatasource,
+    DS3: GooglePlayDeveloperApiDatasource,
+    DS4: GoogleCloudRtdnNotificationDatasource,
+{
+    app_store_server_api_datasource: DS1,
+    app_store_server_notification_datasource: DS2,
+    google_play_developer_api_datasource: DS3,
+    google_cloud_rtdn_notification_datasource: DS4,
+    application_id: String,
+}
+
+#[async_trait]
+impl<DS1, DS2, DS3, DS4> IapRepository for IapRepositoryImpl<DS1, DS2, DS3, DS4>
+where
+    DS1: AppStoreServerApiDatasource,
+    DS2: AppStoreServerNotificationDatasource,
+    DS3: GooglePlayDeveloperApiDatasource,
+    DS4: GoogleCloudRtdnNotificationDatasource,
+{
+    async fn verify_and_get_details<T: TypedProductId>(
+        &self,
+        product_id: T,
+        purchase_id: IapPurchaseId,
+        include_price_info: bool,
+    ) -> Result<IapDetails<T::DetailsType>, ServerError> {
+        let iap_details = match &purchase_id {
+            IapPurchaseId::AppStoreTransactionId(transaction_id) => {
+                let m = self
+                    .app_store_server_api_datasource
+                    .get_transaction_info(transaction_id)
+                    .await?;
+                IapDetails::from_apple_transaction::<T>(m, include_price_info)?
+            }
+            IapPurchaseId::GooglePlayPurchaseToken(token) => {
+                match T::product_type() {
+                    _ProductIdType::Consumable | _ProductIdType::NonConsumable => {
+                        let m = self
+                            .google_play_developer_api_datasource
+                            .get_product_purchase(&self.application_id, product_id.sku(), token)
+                            .await?;
+                        let p = if include_price_info {
+                            Some(
+                                self.google_play_developer_api_datasource
+                                    .get_in_app_product(&self.application_id, product_id.sku())
+                                    .await?,
+                            )
+                        } else {
+                            None
+                        };
+                        IapDetails::from_google_product_purchase::<T>(purchase_id, m, p)?
+                    }
+                    _ProductIdType::Subscription => {
+                        let m = self
+                            .google_play_developer_api_datasource
+                            .get_subscription_purchase_v2(&self.application_id, token)
+                            .await?;
+                        // Price info not available for subscriptions.
+                        //
+                        // This would technically be possible with the
+                        // monetization.subscriptions API, but would be quite
+                        // complex as it requires determining which base plan is
+                        // purchased.
+                        let p = None;
+                        IapDetails::from_google_subscription_purchase::<T>(purchase_id, m, p)?
+                    }
+                }
+            }
+        };
+        if !iap_details.is_active {
+            return Err(NotActive::new());
+        }
+        Ok(iap_details)
+    }
+
+    async fn consume(
+        &self,
+        product_id: IapConsumableId,
+        purchase_id: IapPurchaseId,
+    ) -> Result<(), ServerError> {
+        match purchase_id {
+            IapPurchaseId::GooglePlayPurchaseToken(token) => {
+                self.google_play_developer_api_datasource
+                    .consume_product_purchase(&self.application_id, product_id.sku(), &token)
+                    .await
+            }
+            _ => Ok(()),
+        }
+    }
+
+    async fn parse_apple_notification(
+        &self,
+        body: &str,
+    ) -> Result<IapUpdateNotification, ServerError> {
+        let (notification, transaction_info, _subscription_renewal_info) = self
+            .app_store_server_notification_datasource
+            .parse_notification(body)
+            .await?;
+        Ok(IapUpdateNotification {
+            notification_id: notification.notification_uuid.clone(),
+            time: notification.signed_date,
+            details: NotificationDetails::from_apple_notification(
+                notification,
+                transaction_info,
+                &self.app_store_server_api_datasource,
+            )
+            .await?,
+        })
+    }
+
+    async fn parse_google_notification(
+        &self,
+        authorization_header: &str,
+        body: &str,
+    ) -> Result<IapUpdateNotification, ServerError> {
+        let (wrapper, notification) = self
+            .google_cloud_rtdn_notification_datasource
+            .parse_notification(authorization_header, body)
+            .await?;
+        let application_id = notification.package_name.clone();
+        let details = if notification.test_notification.is_some() {
+            NotificationDetails::Test
+        } else if let Some(subscription_notification) = notification.subscription_notification {
+            NotificationDetails::from_google_subscription_notification(
+                subscription_notification,
+                application_id,
+                &self.google_play_developer_api_datasource,
+            )
+            .await?
+        } else if let Some(voided_purchase_notification) = notification.voided_purchase_notification
+        {
+            NotificationDetails::from_google_voided_purchase_notification(
+                voided_purchase_notification,
+                application_id,
+                &self.google_play_developer_api_datasource,
+            )
+            .await?
+        } else if notification.one_time_product_notification.is_some() {
+            NotificationDetails::Other
+        } else {
+            return Err(GoogleCloudRtdnNotificationParseError::new(
+                "notification did not have one of the recognized types (subscription, one-time purchase, voided purchase, or test)",
+            ));
+        };
+        Ok(IapUpdateNotification {
+            notification_id: wrapper.message.message_id,
+            time: notification.event_time_millis,
+            details,
+        })
+    }
+
+    async fn request_apple_test_notification(&self, sandbox: bool) -> Result<String, ServerError> {
+        self.app_store_server_api_datasource
+            .request_test_notification(sandbox)
+            .await
+    }
+}
+
+impl IapRepositoryImpl {
+    pub(crate) async fn new(
+        application_id: impl Into<String>,
+        expected_aud: impl Into<String>,
+        apple_api_key: &str,
+        apple_key_id: &str,
+        apple_issuer_id: &str,
+        google_workload_identity_audience: &str,
+        google_service_account: &str,
+    ) -> Result<Self, ServerError> {
+        let application_id = application_id.into();
+        let expected_aud = expected_aud.into();
+        Ok(Self {
+            app_store_server_api_datasource: AppStoreServerApiDatasourceImpl::new(
+                apple_api_key,
+                apple_key_id,
+                apple_issuer_id,
+                &application_id,
+                expected_aud.clone(),
+            )
+            .await?,
+            app_store_server_notification_datasource: AppStoreServerNotificationDatasourceImpl::new(
+                expected_aud.clone(),
+            ),
+            google_play_developer_api_datasource: GooglePlayDeveloperApiDatasourceImpl::new(
+                google_workload_identity_audience,
+                google_service_account,
+            )
+            .await,
+            google_cloud_rtdn_notification_datasource:
+                GoogleCloudRtdnNotificationDatasourceImpl::new(expected_aud),
+            application_id,
+        })
+    }
+}
+
+impl<U: IapTypeSpecificDetails> IapDetails<U> {
+    fn from_apple_transaction<T: TypedProductId<DetailsType = U>>(
+        m: at::JwsTransactionDecodedPayloadModel,
+        include_price_info: bool,
+    ) -> Result<Self, ServerError> {
+        Ok(IapDetails {
+            cannonical_id: IapPurchaseId::AppStoreTransactionId(m.original_transaction_id.clone()),
+            // NOTE: For subscriptions, we should also check the expiry date.
+            // This field is only present for subscriptions, so assume true if
+            // it is not present (its presence for subscriptions is validated by
+            // subscription-specific parsing logic later on).
+            is_active: m.revocation_date.is_none()
+                && m.revocation_reason.is_none()
+                && m.expires_date
+                    .map(|expiry| expiry > chrono::Utc::now())
+                    .unwrap_or(true),
+            is_sandbox: m.environment == app_store_server_api::common::Environment::Sandbox,
+            is_finalized_by_client: Unknown,
+            purchase_time: m.purchase_date,
+            region_iso3166_alpha_3: m.storefront.clone(), // Already in ISO 3166-1 alpha-3 format.
+            price_info: if include_price_info {
+                Some(PriceInfo {
+                    price_micros: m.price.ok_or_else(|| {
+                        AppStoreServerApiInvalidResponse::new(
+                            "transaction did not contain price info",
+                        )
+                    })? * 1000,
+                    currency_iso_4217: m.currency.clone().ok_or_else(|| {
+                        AppStoreServerApiInvalidResponse::new(
+                            "transaction did not contain currency info",
+                        )
+                    })?, // Already in ISO 4217 format.
+                })
+            } else {
+                None
+            },
+            type_specific_details: T::extract_details_from_apple_transaction(&m)?,
+        })
+    }
+
+    fn from_google_product_purchase<T: TypedProductId<DetailsType = U>>(
+        purchase_id: IapPurchaseId,
+        m: gp::ProductPurchaseModel,
+        p: Option<gi::InAppProductModel>,
+    ) -> Result<Self, ServerError> {
+        Ok(IapDetails {
+            cannonical_id: purchase_id,
+            is_active: m.purchase_state == gp::PurchaseState::Purchased,
+            is_sandbox: m.purchase_type == Some(gp::PurchaseType::Test),
+            is_finalized_by_client: Known(
+                m.acknowledgement_state == gp::AcknowledgementState::Acknowledged,
+            ),
+            purchase_time: m.purchase_time_millis,
+            region_iso3166_alpha_3: rust_iso3166::from_alpha2(&m.region_code)
+                .ok_or_else(|| {
+                    GooglePlayDeveloperApiInvalidResponse::new(&format!(
+                        "invalid region code '{}'",
+                        m.region_code.clone()
+                    ))
+                })?
+                .alpha3
+                .to_string(),
+            price_info: p
+                .as_ref()
+                .map(|p| PriceInfo::from_google_in_app_product_model(p, &m.region_code))
+                .transpose()?,
+            type_specific_details: T::extract_details_from_google_product_purchase(&m)?,
+        })
+    }
+
+    fn from_google_subscription_purchase<T: TypedProductId<DetailsType = U>>(
+        purchase_id: IapPurchaseId,
+        m: gs::SubscriptionPurchaseV2Model,
+        p: Option<gi::InAppProductModel>,
+    ) -> Result<Self, ServerError> {
+        Ok(IapDetails {
+            cannonical_id: purchase_id,
+            // NOTE: Certain states (ex. SubscriptionStateCanceled) may indicate
+            // the subscription is no longer being renewed, but it may still be
+            // active if it has not yet expired.
+            is_active: (m.subscription_state == gs::SubscriptionState::SubscriptionStateActive
+                || m.subscription_state == gs::SubscriptionState::SubscriptionStatePaused
+                || m.subscription_state == gs::SubscriptionState::SubscriptionStateOnHold
+                || m.subscription_state == gs::SubscriptionState::SubscriptionStateCanceled
+                || m.subscription_state == gs::SubscriptionState::SubscriptionStateInGracePeriod)
+                && m.expires_in_future(),
+            is_sandbox: m.test_purchase.is_some(),
+            is_finalized_by_client: match m.acknowledgement_state {
+                gs::AcknowledgementState::AcknowledgementStateAcknowledged => Known(true),
+                gs::AcknowledgementState::AcknowledgementStatePending => Known(false),
+                gs::AcknowledgementState::Unknown(_)
+                | gs::AcknowledgementState::AcknowledgementStateUnspecified => Unknown,
+            },
+            purchase_time: m.start_time.ok_or_else(|| {
+                GooglePlayDeveloperApiInvalidResponse::new("subscription did not have a start time")
+            })?,
+            region_iso3166_alpha_3: rust_iso3166::from_alpha2(&m.region_code)
+                .ok_or_else(|| {
+                    GooglePlayDeveloperApiInvalidResponse::new(&format!(
+                        "invalid region code '{}'",
+                        m.region_code.clone()
+                    ))
+                })?
+                .alpha3
+                .to_string(),
+            price_info: p
+                .as_ref()
+                .map(|p| PriceInfo::from_google_in_app_product_model(p, &m.region_code))
+                .transpose()?,
+            type_specific_details: T::extract_details_from_google_subscription_purchase(&m)?,
+        })
+    }
+}
+
+impl PriceInfo {
+    fn from_google_in_app_product_model(
+        p: &gi::InAppProductModel,
+        region_code: &str,
+    ) -> Result<Self, ServerError> {
+        let details = p.prices.get(region_code).ok_or_else(|| {
+            GooglePlayDeveloperApiInvalidResponse::new(&format!(
+                "region code '{}' not found in product prices",
+                region_code
+            ))
+        })?;
+        Ok(Self {
+            price_micros: details.price_micros.parse::<i64>().map_err(|e| {
+                GooglePlayDeveloperApiInvalidResponse::with_debug(
+                    "price micros could not be parsed",
+                    &e,
+                )
+            })?,
+            currency_iso_4217: details.currency.clone(),
+        })
+    }
+}
+
+impl TypedProductId for IapNonConsumableId {
+    type DetailsType = NonConsumableDetails;
+
+    fn extract_details_from_apple_transaction(
+        _m: &at::JwsTransactionDecodedPayloadModel,
+    ) -> Result<Self::DetailsType, ServerError> {
+        Ok(NonConsumableDetails {})
+    }
+
+    fn extract_details_from_google_product_purchase(
+        _m: &gp::ProductPurchaseModel,
+    ) -> Result<Self::DetailsType, ServerError> {
+        Ok(NonConsumableDetails {})
+    }
+
+    fn extract_details_from_google_subscription_purchase(
+        _m: &gs::SubscriptionPurchaseV2Model,
+    ) -> Result<Self::DetailsType, ServerError> {
+        unreachable!()
+    }
+}
+
+impl TypedProductId for IapConsumableId {
+    type DetailsType = ConsumableDetails;
+
+    fn extract_details_from_apple_transaction(
+        m: &at::JwsTransactionDecodedPayloadModel,
+    ) -> Result<Self::DetailsType, ServerError> {
+        Ok(ConsumableDetails {
+            is_consumed: Unknown,
+            quantity: m.quantity.map(|q| q as i64).unwrap_or(1),
+        })
+    }
+
+    fn extract_details_from_google_product_purchase(
+        m: &gp::ProductPurchaseModel,
+    ) -> Result<Self::DetailsType, ServerError> {
+        Ok(ConsumableDetails {
+            is_consumed: Known(m.consumption_state == gp::ConsumptionState::Consumed),
+            quantity: m.quantity.map(|q| q as i64).unwrap_or(1),
+        })
+    }
+
+    fn extract_details_from_google_subscription_purchase(
+        _m: &gs::SubscriptionPurchaseV2Model,
+    ) -> Result<Self::DetailsType, ServerError> {
+        unreachable!()
+    }
+}
+
+impl TypedProductId for IapSubscriptionId {
+    type DetailsType = SubscriptionDetails;
+
+    fn extract_details_from_apple_transaction(
+        m: &at::JwsTransactionDecodedPayloadModel,
+    ) -> Result<Self::DetailsType, ServerError> {
+        Ok(SubscriptionDetails {
+            expiration_time: m.expires_date.ok_or_else(|| {
+                AppStoreServerApiInvalidResponse::new(
+                    "subscription's transaction info did not contain expiration date",
+                )
+            })?,
+        })
+    }
+
+    fn extract_details_from_google_product_purchase(
+        _m: &gp::ProductPurchaseModel,
+    ) -> Result<Self::DetailsType, ServerError> {
+        unreachable!()
+    }
+
+    fn extract_details_from_google_subscription_purchase(
+        m: &gs::SubscriptionPurchaseV2Model,
+    ) -> Result<Self::DetailsType, ServerError> {
+        Ok(SubscriptionDetails {
+            expiration_time: m
+                .line_items
+                .iter()
+                .max_by_key(|li| li.expiry_time)
+                .ok_or_else(|| {
+                    GooglePlayDeveloperApiInvalidResponse::new(
+                        "subscription did not have any line items",
+                    )
+                })?
+                .expiry_time,
+        })
+    }
+}
+
+impl NotificationDetails {
+    /// A notification only says that something happened to a purchase. What
+    /// happened is read from the store itself, and a notification the store's
+    /// record does not bear out is rejected.
+    async fn from_apple_notification<T: AppStoreServerApiDatasource>(
+        notification: an::ResponseBodyV2DecodedPayloadModel,
+        reported_transaction: Option<at::JwsTransactionDecodedPayloadModel>,
+        app_store_server_api_datasource: &T,
+    ) -> Result<Self, ServerError> {
+        use an::SubscriptionStatus::*;
+
+        let expected_data_missing_err = || {
+            Err(AppStoreServerApiInvalidResponse::new(&format!(
+                "notification type {:?} did not contain expected data",
+                notification.notification_type
+            )))
+        };
+        Ok(
+            match (&notification.notification_type, &notification.subtype) {
+                (an::NotificationType::Test, _) => NotificationDetails::Test,
+
+                (an::NotificationType::Subscribed, _) => {
+                    let (Some(data), Some(reported)) = (notification.data, reported_transaction)
+                    else {
+                        return expected_data_missing_err();
+                    };
+                    let latest = app_store_subscription(
+                        app_store_server_api_datasource,
+                        &reported,
+                        &[Active, BillingGracePeriod],
+                    )
+                    .await?;
+                    NotificationDetails::SubscriptionStarted {
+                        application_id: data.bundle_id,
+                        product_id: IapSubscriptionId(latest.product_id.clone()),
+                        purchase_id: IapPurchaseId::AppStoreTransactionId(
+                            latest.original_transaction_id.clone(),
+                        ),
+                        details: IapDetails::from_apple_transaction::<IapSubscriptionId>(
+                            latest, false,
+                        )?,
+                    }
+                }
+
+                (an::NotificationType::DidRenew, _)
+                | (
+                    an::NotificationType::DidFailToRenew,
+                    Some(an::NotificationSubtype::GracePeriod),
+                )
+                | (an::NotificationType::RefundReversed, _)
+                | (an::NotificationType::RenewalExtended, _) => {
+                    let (Some(data), Some(reported)) = (notification.data, reported_transaction)
+                    else {
+                        return expected_data_missing_err();
+                    };
+                    let is_refund_reversal =
+                        notification.notification_type == an::NotificationType::RefundReversed;
+                    // A refund of a one-time purchase can be reversed as well,
+                    // but this crate reports nothing that restores one.
+                    if is_refund_reversal
+                        && !matches!(
+                            reported.transaction_type,
+                            at::TransactionType::AutoRenewableSubscription
+                        )
+                    {
+                        return Ok(NotificationDetails::Other);
+                    }
+                    let renewal_id =
+                        if notification.notification_type == an::NotificationType::DidRenew {
+                            Some(
+                                app_store_transaction(app_store_server_api_datasource, &reported)
+                                    .await?
+                                    .transaction_id,
+                            )
+                        } else {
+                            None
+                        };
+                    // A reversed refund restores a period that may have
+                    // ended since; only a still revoked subscription denies it.
+                    let expected: &[an::SubscriptionStatus] = if is_refund_reversal {
+                        &[Active, BillingGracePeriod, BillingRetry, Expired]
+                    } else {
+                        &[Active, BillingGracePeriod]
+                    };
+                    let latest = app_store_subscription(
+                        app_store_server_api_datasource,
+                        &reported,
+                        expected,
+                    )
+                    .await?;
+                    NotificationDetails::SubscriptionExpiryChanged {
+                        application_id: data.bundle_id,
+                        product_id: IapSubscriptionId(latest.product_id.clone()),
+                        purchase_id: IapPurchaseId::AppStoreTransactionId(
+                            latest.original_transaction_id.clone(),
+                        ),
+                        renewal_id,
+                        details: IapDetails::from_apple_transaction::<IapSubscriptionId>(
+                            latest, false,
+                        )?,
+                    }
+                }
+
+                (an::NotificationType::DidFailToRenew, _)
+                | (an::NotificationType::Expired, _)
+                | (an::NotificationType::GracePeriodExpired, _) => {
+                    let (Some(data), Some(reported)) = (notification.data, reported_transaction)
+                    else {
+                        return expected_data_missing_err();
+                    };
+                    let latest = app_store_subscription(
+                        app_store_server_api_datasource,
+                        &reported,
+                        &[Expired, BillingRetry, Revoked],
+                    )
+                    .await?;
+                    NotificationDetails::SubscriptionEnded {
+                        application_id: data.bundle_id,
+                        product_id: IapSubscriptionId(latest.product_id.clone()),
+                        purchase_id: IapPurchaseId::AppStoreTransactionId(
+                            latest.original_transaction_id.clone(),
+                        ),
+                        details: IapDetails::from_apple_transaction::<IapSubscriptionId>(
+                            latest, false,
+                        )?,
+                        reason: if notification.notification_type
+                            == an::NotificationType::GracePeriodExpired
+                            || notification.subtype == Some(an::NotificationSubtype::BillingRetry)
+                        {
+                            SubscriptionEndReason::FailedToRenew
+                        } else if notification.subtype == Some(an::NotificationSubtype::Voluntary) {
+                            SubscriptionEndReason::Cancelled { details: None }
+                        } else if notification.subtype
+                            == Some(an::NotificationSubtype::PriceIncrease)
+                        {
+                            SubscriptionEndReason::DeclinedPriceIncrease
+                        } else {
+                            SubscriptionEndReason::Unknown
+                        },
+                    }
+                }
+
+                (an::NotificationType::Refund, _) | (an::NotificationType::Revoke, _) => {
+                    let (Some(data), Some(reported)) = (notification.data, reported_transaction)
+                    else {
+                        return expected_data_missing_err();
+                    };
+                    let transaction_info =
+                        app_store_transaction(app_store_server_api_datasource, &reported).await?;
+                    if transaction_info.revocation_date.is_none() {
+                        return Err(NotificationNotConfirmedByStore::new(
+                            "transaction is not revoked",
+                        ));
+                    }
+                    match transaction_info.transaction_type {
+                        at::TransactionType::NonConsumable => {
+                            NotificationDetails::NonConsumableVoided {
+                                application_id: data.bundle_id,
+                                product_id: IapNonConsumableId(transaction_info.product_id.clone()),
+                                purchase_id: IapPurchaseId::AppStoreTransactionId(
+                                    transaction_info.original_transaction_id.clone(),
+                                ),
+                                reason: Some(format!("{:?}", transaction_info.revocation_reason)),
+                                details: IapDetails::from_apple_transaction::<IapNonConsumableId>(
+                                    transaction_info,
+                                    false,
+                                )?,
+                                is_refunded: notification.notification_type
+                                    == an::NotificationType::Refund,
+                            }
+                        }
+                        at::TransactionType::Consumable => NotificationDetails::ConsumableVoided {
+                            application_id: data.bundle_id,
+                            product_id: IapConsumableId(transaction_info.product_id.clone()),
+                            purchase_id: IapPurchaseId::AppStoreTransactionId(
+                                transaction_info.original_transaction_id.clone(),
+                            ),
+                            reason: Some(format!("{:?}", transaction_info.revocation_reason)),
+                            details: IapDetails::from_apple_transaction::<IapConsumableId>(
+                                transaction_info,
+                                false,
+                            )?,
+                            is_refunded: notification.notification_type
+                                == an::NotificationType::Refund,
+                        },
+                        _ => NotificationDetails::SubscriptionEnded {
+                            application_id: data.bundle_id,
+                            product_id: IapSubscriptionId(transaction_info.product_id.clone()),
+                            purchase_id: IapPurchaseId::AppStoreTransactionId(
+                                transaction_info.original_transaction_id.clone(),
+                            ),
+                            details: IapDetails::from_apple_transaction::<IapSubscriptionId>(
+                                transaction_info,
+                                false,
+                            )?,
+                            reason: SubscriptionEndReason::Voided {
+                                is_refunded: notification.notification_type
+                                    == an::NotificationType::Refund,
+                            },
+                        },
+                    }
+                }
+
+                // Changes that do not affect validity or expiry.
+                (an::NotificationType::DidChangeRenewalPref, _)
+                | (an::NotificationType::DidChangeRenewalStatus, _)
+                | (an::NotificationType::OfferRedeemed, _)
+                | (an::NotificationType::PriceIncrease, _)
+                | (an::NotificationType::RefundDeclined, _)
+                | (an::NotificationType::RenewalExtension, _)
+                | (an::NotificationType::ExternalPurchaseToken, _)
+                | (an::NotificationType::OneTimeCharge, _)
+                | (an::NotificationType::ConsumptionRequest, _)
+                | (an::NotificationType::Unknown(_), _) => NotificationDetails::Other,
+            },
+        )
+    }
+
+    async fn from_google_subscription_notification<T: GooglePlayDeveloperApiDatasource>(
+        notification: gn::SubscriptionNotification,
+        application_id: String,
+        google_play_developer_api_datasource: &T,
+    ) -> Result<Self, ServerError> {
+        let api_data = google_play_developer_api_datasource
+            .get_subscription_purchase_v2(&application_id, &notification.purchase_token)
+            .await?;
+        let product_id = IapSubscriptionId(
+            api_data
+                .line_items
+                .last()
+                .ok_or_else(|| {
+                    GooglePlayDeveloperApiInvalidResponse::new(
+                        "subscription did not have any line items",
+                    )
+                })?
+                .product_id
+                .clone(),
+        );
+        let purchase_id = IapPurchaseId::GooglePlayPurchaseToken(notification.purchase_token);
+        let (entitled, ended) = (api_data.is_entitled(), api_data.is_ended());
+        let confirm = |confirmed: bool| {
+            if confirmed {
+                Ok(())
+            } else {
+                Err(NotificationNotConfirmedByStore::new(&format!(
+                    "subscription is {:?}",
+                    api_data.subscription_state
+                )))
+            }
+        };
+        match notification.notification_type {
+            gn::SubscriptionNotificationType::SubscriptionRenewed
+            | gn::SubscriptionNotificationType::SubscriptionRecovered
+            | gn::SubscriptionNotificationType::SubscriptionInGracePeriod
+            | gn::SubscriptionNotificationType::SubscriptionDeferred => confirm(entitled)?,
+            gn::SubscriptionNotificationType::SubscriptionExpired
+            | gn::SubscriptionNotificationType::SubscriptionRevoked
+            | gn::SubscriptionNotificationType::SubscriptionPaused
+            | gn::SubscriptionNotificationType::SubscriptionOnHold => confirm(ended)?,
+            _ => {}
+        }
+        Ok(match notification.notification_type {
+            gn::SubscriptionNotificationType::SubscriptionPurchased => {
+                NotificationDetails::SubscriptionStarted {
+                    application_id,
+                    product_id,
+                    purchase_id: purchase_id.clone(),
+                    details: IapDetails::from_google_subscription_purchase::<IapSubscriptionId>(
+                        purchase_id,
+                        api_data,
+                        None,
+                    )?,
+                }
+            }
+
+            gn::SubscriptionNotificationType::SubscriptionRenewed
+            | gn::SubscriptionNotificationType::SubscriptionRecovered
+            | gn::SubscriptionNotificationType::SubscriptionInGracePeriod
+            | gn::SubscriptionNotificationType::SubscriptionDeferred => {
+                NotificationDetails::SubscriptionExpiryChanged {
+                    application_id,
+                    product_id,
+                    purchase_id: purchase_id.clone(),
+                    renewal_id: if notification.notification_type
+                        == gn::SubscriptionNotificationType::SubscriptionRenewed
+                        || notification.notification_type
+                            == gn::SubscriptionNotificationType::SubscriptionRecovered
+                    {
+                        Some(api_data.latest_order_id.clone())
+                    } else {
+                        None
+                    },
+                    details: IapDetails::from_google_subscription_purchase::<IapSubscriptionId>(
+                        purchase_id,
+                        api_data,
+                        None,
+                    )?,
+                }
+            }
+
+            gn::SubscriptionNotificationType::SubscriptionExpired
+            | gn::SubscriptionNotificationType::SubscriptionRevoked
+            | gn::SubscriptionNotificationType::SubscriptionPaused
+            | gn::SubscriptionNotificationType::SubscriptionOnHold => {
+                let reason = if notification.notification_type
+                    == gn::SubscriptionNotificationType::SubscriptionPaused
+                {
+                    SubscriptionEndReason::Paused
+                } else if api_data
+                    .canceled_state_context
+                    .as_ref()
+                    .map(|csc| csc.system_initiated_cancellation.is_some())
+                    .unwrap_or(false)
+                {
+                    SubscriptionEndReason::FailedToRenew
+                } else if api_data
+                    .canceled_state_context
+                    .as_ref()
+                    .map(|csc| csc.user_initiated_cancellation.is_some())
+                    .unwrap_or(false)
+                {
+                    SubscriptionEndReason::Cancelled {
+                        details: Some(format!(
+                            "{:?}",
+                            api_data
+                                .canceled_state_context
+                                .as_ref()
+                                .unwrap()
+                                .user_initiated_cancellation
+                                .as_ref()
+                                .unwrap()
+                        )),
+                    }
+                } else {
+                    SubscriptionEndReason::Unknown
+                };
+                NotificationDetails::SubscriptionEnded {
+                    application_id,
+                    product_id,
+                    purchase_id: purchase_id.clone(),
+                    details: IapDetails::from_google_subscription_purchase::<IapSubscriptionId>(
+                        purchase_id,
+                        api_data,
+                        None,
+                    )?,
+                    reason,
+                }
+            }
+
+            // Perhaps counterintuitively, subscription cancellation and restart
+            // events are not important as they do not affect subscription
+            // expiry. After cancellation, the subscription will continue as
+            // normal until the expiry date, at which point an expiry
+            // notification is received and caught above.
+            //
+            // To continue the confusing naming, pausing should technically be
+            // the same way, but pausing the subscription does not cause a
+            // SubscriptionPaused event. Rather, it causes a
+            // SubscriptionPauseScheduleChanged event, and the
+            // SubscriptionPaused event indicates the start of the actual pause
+            // period, which should not be ignored.
+            //
+            // Note on capturing cancellation reason:
+            //   Since we fetch the full subscription information upon receiving
+            //   an expiry event, we will be able to see cancellation reason at
+            //   that point, so we don't need to capture it now.
+            gn::SubscriptionNotificationType::SubscriptionRestarted
+            | gn::SubscriptionNotificationType::SubscriptionCanceled => NotificationDetails::Other,
+
+            // Changes that do not affect validity or expiry.
+            gn::SubscriptionNotificationType::SubscriptionPriceChangeConfirmed
+            | gn::SubscriptionNotificationType::SubscriptionPauseScheduleChanged
+            | gn::SubscriptionNotificationType::SubscriptionPendingPurchaseCanceled => {
+                NotificationDetails::Other
+            }
+        })
+    }
+
+    async fn from_google_voided_purchase_notification<T: GooglePlayDeveloperApiDatasource>(
+        notification: gn::VoidedPurchaseNotification,
+        application_id: String,
+        google_play_developer_api_datasource: &T,
+    ) -> Result<Self, ServerError> {
+        Ok(match notification.product_type {
+            gn::VoidedPurchaseProductType::ProductTypeOneTime => {
+                let m = google_play_developer_api_datasource
+                    .get_product_purchase_v2(&application_id, &notification.purchase_token)
+                    .await?;
+                if !m.is_voided() {
+                    return Err(NotificationNotConfirmedByStore::new(&format!(
+                        "purchase is {:?} and not refunded",
+                        m.purchase_state_context.purchase_state
+                    )));
+                }
+                // The purchase does not say whether the product is a consumable
+                // or a non-consumable.
+                NotificationDetails::UnknownOneTimePurchaseVoided {
+                    application_id,
+                    purchase_id: IapPurchaseId::GooglePlayPurchaseToken(
+                        notification.purchase_token,
+                    ),
+                    is_refunded: notification.refund_type
+                        == gn::VoidedPurchaseRefundType::RefundTypeFullRefund,
+                    reason: None,
+                }
+            }
+            gn::VoidedPurchaseProductType::ProductTypeSubscription => {
+                let m = google_play_developer_api_datasource
+                    .get_subscription_purchase_v2(&application_id, &notification.purchase_token)
+                    .await?;
+                if !m.is_ended() {
+                    return Err(NotificationNotConfirmedByStore::new(&format!(
+                        "subscription is {:?}",
+                        m.subscription_state
+                    )));
+                }
+                let purchase_id =
+                    IapPurchaseId::GooglePlayPurchaseToken(notification.purchase_token);
+                NotificationDetails::SubscriptionEnded {
+                    application_id,
+                    product_id: IapSubscriptionId(
+                        m.line_items
+                            .last()
+                            .ok_or_else(|| {
+                                GooglePlayDeveloperApiInvalidResponse::new(
+                                    "subscription did not have any line items",
+                                )
+                            })?
+                            .product_id
+                            .clone(),
+                    ),
+                    purchase_id: purchase_id.clone(),
+                    details: IapDetails::from_google_subscription_purchase::<IapSubscriptionId>(
+                        purchase_id,
+                        m,
+                        None,
+                    )?,
+                    reason: SubscriptionEndReason::Voided {
+                        is_refunded: notification.refund_type
+                            == gn::VoidedPurchaseRefundType::RefundTypeFullRefund,
+                    },
+                }
+            }
+        })
+    }
+}
+
+// Internal: What the store says.
+// ----------------------------------------------------------------------------
+
+/// The transaction a notification reports, as the App Store has it.
+async fn app_store_transaction<T: AppStoreServerApiDatasource>(
+    app_store_server_api_datasource: &T,
+    reported: &at::JwsTransactionDecodedPayloadModel,
+) -> Result<at::JwsTransactionDecodedPayloadModel, ServerError> {
+    let transaction = app_store_server_api_datasource
+        .get_transaction_info(&reported.transaction_id)
+        .await?;
+    if transaction.original_transaction_id != reported.original_transaction_id {
+        return Err(NotificationNotConfirmedByStore::new(
+            "transaction belongs to another purchase",
+        ));
+    }
+    Ok(transaction)
+}
+
+/// The most recent transaction of the subscription a notification reports on,
+/// provided the App Store has the subscription in one of the `expected`
+/// statuses.
+async fn app_store_subscription<T: AppStoreServerApiDatasource>(
+    app_store_server_api_datasource: &T,
+    reported: &at::JwsTransactionDecodedPayloadModel,
+    expected: &[an::SubscriptionStatus],
+) -> Result<at::JwsTransactionDecodedPayloadModel, ServerError> {
+    let (status, latest) = app_store_server_api_datasource
+        .get_subscription_status(&reported.original_transaction_id)
+        .await?;
+    if !expected.contains(&status) {
+        return Err(NotificationNotConfirmedByStore::new(&format!(
+            "subscription is {status:?}"
+        )));
+    }
+    Ok(latest)
+}
+
+impl gs::SubscriptionPurchaseV2Model {
+    fn expires_in_future(&self) -> bool {
+        self.line_items
+            .iter()
+            .any(|li| li.expiry_time > chrono::Utc::now())
+    }
+
+    /// The subscriber has access now: what a renewal, a recovery, a grace
+    /// period or a deferral leaves behind.
+    fn is_entitled(&self) -> bool {
+        matches!(
+            self.subscription_state,
+            gs::SubscriptionState::SubscriptionStateActive
+                | gs::SubscriptionState::SubscriptionStateInGracePeriod
+                | gs::SubscriptionState::SubscriptionStateCanceled
+        ) && self.expires_in_future()
+    }
+
+    /// The subscriber has no access now: the subscription is paused or on
+    /// hold, or everything in it has expired.
+    fn is_ended(&self) -> bool {
+        matches!(
+            self.subscription_state,
+            gs::SubscriptionState::SubscriptionStatePaused
+                | gs::SubscriptionState::SubscriptionStateOnHold
+        ) || !self.expires_in_future()
+    }
+}
+
+impl gv::ProductPurchaseV2Model {
+    /// Cancelled, or refunded in part. An absent `refundableQuantity` proves
+    /// nothing, since Google leaves out a field it has no value for.
+    fn is_voided(&self) -> bool {
+        self.purchase_state_context.purchase_state == gv::PurchaseState::Cancelled
+            || self
+                .product_line_item
+                .iter()
+                .filter_map(|item| item.product_offer_details.as_ref())
+                .any(|offer| {
+                    offer
+                        .refundable_quantity
+                        .is_some_and(|refundable| refundable < offer.quantity.unwrap_or(1))
+                })
+    }
+}
+
+// Tests.
+// ----------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+
+    use base64::{prelude::BASE64_STANDARD, Engine as _};
+    use chrono::{Duration, Utc};
+    use serde_json::{json, Value};
+
+    use crate::internal::rsc::iap::data::models::{
+        app_store_server_api::jws_renewal_info_decoded_payload_model::JwsRenewalInfoDecodedPayloadModel,
+        google_cloud_rtdn_notifications::pub_sub_model::PubSubModel,
+    };
+
+    use super::*;
+
+    // Fakes: each answers with the JSON its store would send.
+    // ------------------------------------------------------------------------
+
+    fn parsed<T: serde::de::DeserializeOwned>(json: &Value) -> T {
+        serde_json::from_value(json.clone()).unwrap()
+    }
+
+    /// What the App Store has on record.
+    #[derive(Default)]
+    struct AppStore {
+        transactions: HashMap<&'static str, Value>,
+        subscriptions: HashMap<&'static str, (an::SubscriptionStatus, Value)>,
+    }
+
+    #[async_trait]
+    impl AppStoreServerApiDatasource for AppStore {
+        async fn get_transaction_info(
+            &self,
+            transaction_id: &str,
+        ) -> Result<at::JwsTransactionDecodedPayloadModel, ServerError> {
+            Ok(parsed(&self.transactions[transaction_id]))
+        }
+
+        async fn get_subscription_status(
+            &self,
+            original_transaction_id: &str,
+        ) -> Result<
+            (
+                an::SubscriptionStatus,
+                at::JwsTransactionDecodedPayloadModel,
+            ),
+            ServerError,
+        > {
+            let (status, latest) = &self.subscriptions[original_transaction_id];
+            Ok((*status, parsed(latest)))
+        }
+
+        async fn request_test_notification(&self, _sandbox: bool) -> Result<String, ServerError> {
+            unreachable!()
+        }
+    }
+
+    /// The notification a caller posts, already decoded.
+    struct AppleNotification {
+        notification_type: &'static str,
+        transaction: Value,
+    }
+
+    #[async_trait]
+    impl AppStoreServerNotificationDatasource for AppleNotification {
+        async fn parse_notification(
+            &self,
+            _body: &str,
+        ) -> Result<
+            (
+                an::ResponseBodyV2DecodedPayloadModel,
+                Option<at::JwsTransactionDecodedPayloadModel>,
+                Option<JwsRenewalInfoDecodedPayloadModel>,
+            ),
+            ServerError,
+        > {
+            Ok((
+                parsed(&json!({
+                    "notificationType": self.notification_type,
+                    "data": { "bundleId": "app", "environment": "Production" },
+                    "version": "2.0",
+                    "signedDate": Utc::now().timestamp_millis(),
+                    "notificationUUID": "uuid",
+                })),
+                Some(parsed(&self.transaction)),
+                None,
+            ))
+        }
+    }
+
+    /// What Google Play has on record.
+    #[derive(Default)]
+    struct Play {
+        subscription: Option<Value>,
+        product: Option<Value>,
+    }
+
+    #[async_trait]
+    impl GooglePlayDeveloperApiDatasource for Play {
+        async fn get_product_purchase(
+            &self,
+            _package_name: &str,
+            _product_id: &str,
+            _token: &str,
+        ) -> Result<gp::ProductPurchaseModel, ServerError> {
+            unreachable!()
+        }
+
+        async fn get_product_purchase_v2(
+            &self,
+            _package_name: &str,
+            _token: &str,
+        ) -> Result<gv::ProductPurchaseV2Model, ServerError> {
+            Ok(parsed(self.product.as_ref().unwrap()))
+        }
+
+        async fn get_subscription_purchase_v2(
+            &self,
+            _package_name: &str,
+            _token: &str,
+        ) -> Result<gs::SubscriptionPurchaseV2Model, ServerError> {
+            Ok(parsed(self.subscription.as_ref().unwrap()))
+        }
+
+        async fn get_in_app_product(
+            &self,
+            _package_name: &str,
+            _sku: &str,
+        ) -> Result<gi::InAppProductModel, ServerError> {
+            unreachable!()
+        }
+
+        async fn consume_product_purchase(
+            &self,
+            _package_name: &str,
+            _product_id: &str,
+            _token: &str,
+        ) -> Result<(), ServerError> {
+            unreachable!()
+        }
+    }
+
+    /// The notification a caller posts, already decoded.
+    struct GoogleNotification(Value);
+
+    #[async_trait]
+    impl GoogleCloudRtdnNotificationDatasource for GoogleNotification {
+        async fn parse_notification(
+            &self,
+            _authorization_header: &str,
+            _body: &str,
+        ) -> Result<(PubSubModel, gn::DeveloperNotificationModel), ServerError> {
+            let mut notification = json!({
+                "version": "1.0",
+                "packageName": "app",
+                "eventTimeMillis": Utc::now().timestamp_millis().to_string(),
+            });
+            notification
+                .as_object_mut()
+                .unwrap()
+                .extend(self.0.as_object().unwrap().clone());
+            Ok((
+                parsed(&json!({
+                    "message": {
+                        "data": BASE64_STANDARD.encode("{}"),
+                        "messageId": "id",
+                    },
+                    "subscription": "subscription",
+                })),
+                parsed(&notification),
+            ))
+        }
+    }
+
+    async fn apple(
+        notification_type: &'static str,
+        reported: Value,
+        store: AppStore,
+    ) -> Result<NotificationDetails, ServerError> {
+        IapRepositoryImpl {
+            app_store_server_api_datasource: store,
+            app_store_server_notification_datasource: AppleNotification {
+                notification_type,
+                transaction: reported,
+            },
+            google_play_developer_api_datasource: Play::default(),
+            google_cloud_rtdn_notification_datasource: GoogleNotification(json!({})),
+            application_id: "app".to_owned(),
+        }
+        .parse_apple_notification("")
+        .await
+        .map(|notification| notification.details)
+    }
+
+    async fn google(notification: Value, store: Play) -> Result<NotificationDetails, ServerError> {
+        IapRepositoryImpl {
+            app_store_server_api_datasource: AppStore::default(),
+            app_store_server_notification_datasource: AppleNotification {
+                notification_type: "TEST",
+                transaction: json!({}),
+            },
+            google_play_developer_api_datasource: store,
+            google_cloud_rtdn_notification_datasource: GoogleNotification(notification),
+            application_id: "app".to_owned(),
+        }
+        .parse_google_notification("", "")
+        .await
+        .map(|notification| notification.details)
+    }
+
+    // Fixtures.
+    // ------------------------------------------------------------------------
+
+    fn millis(days_from_now: i64) -> i64 {
+        (Utc::now() + Duration::days(days_from_now)).timestamp_millis()
+    }
+
+    /// An App Store transaction of purchase `1`; `extra` overrides fields.
+    fn transaction(transaction_type: &str, id: &str, extra: Value) -> Value {
+        let mut transaction = json!({
+            "bundleId": "app",
+            "environment": "Production",
+            "originalTransactionId": "1",
+            "productId": "product",
+            "purchaseDate": millis(-40),
+            "signedDate": millis(0),
+            "storefront": "USA",
+            "transactionId": id,
+            "type": transaction_type,
+        });
+        transaction
+            .as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        transaction
+    }
+
+    fn subscription_period(id: &str, expires_in_days: i64) -> Value {
+        transaction(
+            "Auto-Renewable Subscription",
+            id,
+            json!({ "expiresDate": millis(expires_in_days) }),
+        )
+    }
+
+    fn app_store_subscription_is(status: an::SubscriptionStatus, latest: Value) -> AppStore {
+        AppStore {
+            subscriptions: HashMap::from([("1", (status, latest.clone()))]),
+            transactions: HashMap::from([("1", latest.clone()), ("2", latest)]),
+        }
+    }
+
+    fn play_subscription(state: &str, expires_in_days: i64) -> Play {
+        Play {
+            subscription: Some(json!({
+                "regionCode": "US",
+                "lineItems": [{
+                    "productId": "product",
+                    "expiryTime": (Utc::now() + Duration::days(expires_in_days)).to_rfc3339(),
+                }],
+                "startTime": (Utc::now() - Duration::days(40)).to_rfc3339(),
+                "subscriptionState": state,
+                "latestOrderId": "order",
+                "acknowledgementState": "ACKNOWLEDGEMENT_STATE_ACKNOWLEDGED",
+            })),
+            ..Default::default()
+        }
+    }
+
+    fn play_subscription_notification(notification_type: u8) -> Value {
+        json!({ "subscriptionNotification": {
+            "version": "1.0",
+            "notificationType": notification_type,
+            "purchaseToken": "token",
+            "subscriptionId": "product",
+        }})
+    }
+
+    fn play_voided_notification(product_type: u8) -> Value {
+        json!({ "voidedPurchaseNotification": {
+            "purchaseToken": "token",
+            "orderId": "order",
+            "productType": product_type,
+            "refundType": 1,
+        }})
+    }
+
+    fn play_product(state: &str, offer: Value) -> Play {
+        Play {
+            product: Some(json!({
+                "productLineItem": [{ "productId": "product", "productOfferDetails": offer }],
+                "purchaseStateContext": { "purchaseState": state },
+            })),
+            ..Default::default()
+        }
+    }
+
+    const EXPIRED: u8 = 13;
+    const RENEWED: u8 = 2;
+    const SUBSCRIPTION: u8 = 1;
+    const ONE_TIME: u8 = 2;
+
+    // App Store.
+    // ------------------------------------------------------------------------
+
+    #[tokio::test]
+    async fn apple_refund_needs_a_revoked_transaction_at_the_store() {
+        let reported = transaction(
+            "Non-Consumable",
+            "1",
+            json!({ "revocationDate": millis(0) }),
+        );
+        let unrevoked = AppStore {
+            transactions: HashMap::from([("1", transaction("Non-Consumable", "1", json!({})))]),
+            ..Default::default()
+        };
+        assert!(apple("REFUND", reported.clone(), unrevoked).await.is_err());
+
+        let revoked = AppStore {
+            transactions: HashMap::from([("1", reported.clone())]),
+            ..Default::default()
+        };
+        assert!(matches!(
+            apple("REFUND", reported, revoked).await.unwrap(),
+            NotificationDetails::NonConsumableVoided {
+                is_refunded: true,
+                ..
+            }
+        ));
+    }
+
+    #[tokio::test]
+    async fn apple_refund_of_a_transaction_from_another_purchase_is_rejected() {
+        let reported = transaction("Consumable", "2", json!({ "revocationDate": millis(0) }));
+        let store = AppStore {
+            transactions: HashMap::from([(
+                "2",
+                transaction(
+                    "Consumable",
+                    "2",
+                    json!({ "originalTransactionId": "9", "revocationDate": millis(0) }),
+                ),
+            )]),
+            ..Default::default()
+        };
+        assert!(apple("REFUND", reported, store).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn apple_expiry_needs_an_ended_subscription_at_the_store() {
+        let reported = subscription_period("1", -1);
+        for (status, accepted) in [
+            (an::SubscriptionStatus::Active, false),
+            (an::SubscriptionStatus::BillingGracePeriod, false),
+            (an::SubscriptionStatus::Expired, true),
+            (an::SubscriptionStatus::BillingRetry, true),
+            (an::SubscriptionStatus::Revoked, true),
+        ] {
+            let latest = subscription_period("2", if accepted { -1 } else { 30 });
+            let result = apple(
+                "EXPIRED",
+                reported.clone(),
+                app_store_subscription_is(status, latest),
+            )
+            .await;
+            assert_eq!(result.is_ok(), accepted, "{status:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn apple_renewal_takes_the_expiry_from_the_store() {
+        // The notification claims ten years; the store's latest period ends in 30 days.
+        let reported = subscription_period("2", 3650);
+        let latest = subscription_period("2", 30);
+        let details = apple(
+            "DID_RENEW",
+            reported.clone(),
+            app_store_subscription_is(an::SubscriptionStatus::Active, latest),
+        )
+        .await
+        .unwrap();
+        let NotificationDetails::SubscriptionExpiryChanged {
+            renewal_id,
+            details,
+            ..
+        } = details
+        else {
+            panic!("{details:?}");
+        };
+        assert_eq!(renewal_id.as_deref(), Some("2"));
+        let expires_in = details.type_specific_details.expiration_time - Utc::now();
+        assert!(expires_in < Duration::days(31), "{expires_in}");
+
+        let ended = app_store_subscription_is(
+            an::SubscriptionStatus::Expired,
+            subscription_period("2", -1),
+        );
+        assert!(apple("DID_RENEW", reported, ended).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn apple_refund_reversal_needs_an_unrevoked_subscription_at_the_store() {
+        let reported = subscription_period("1", -1);
+        for (status, accepted) in [
+            (an::SubscriptionStatus::Active, true),
+            (an::SubscriptionStatus::BillingGracePeriod, true),
+            (an::SubscriptionStatus::BillingRetry, true),
+            (an::SubscriptionStatus::Expired, true),
+            (an::SubscriptionStatus::Revoked, false),
+        ] {
+            let latest = subscription_period("1", -1);
+            let result = apple(
+                "REFUND_REVERSED",
+                reported.clone(),
+                app_store_subscription_is(status, latest),
+            )
+            .await;
+            assert_eq!(result.is_ok(), accepted, "{status:?}");
+        }
+
+        for one_time in ["Consumable", "Non-Consumable"] {
+            assert!(matches!(
+                apple(
+                    "REFUND_REVERSED",
+                    transaction(one_time, "1", json!({})),
+                    AppStore::default()
+                )
+                .await
+                .unwrap(),
+                NotificationDetails::Other
+            ));
+        }
+    }
+
+    // Google Play.
+    // ------------------------------------------------------------------------
+
+    #[tokio::test]
+    async fn google_expiry_needs_an_ended_subscription_at_the_store() {
+        for (state, expires_in_days, accepted) in [
+            ("SUBSCRIPTION_STATE_ACTIVE", 30, false),
+            ("SUBSCRIPTION_STATE_CANCELED", 30, false),
+            ("SUBSCRIPTION_STATE_IN_GRACE_PERIOD", 3, false),
+            ("SUBSCRIPTION_STATE_EXPIRED", -1, true),
+            ("SUBSCRIPTION_STATE_ON_HOLD", 30, true),
+            ("SUBSCRIPTION_STATE_PAUSED", 30, true),
+        ] {
+            for notification in [
+                play_subscription_notification(EXPIRED),
+                play_voided_notification(SUBSCRIPTION),
+            ] {
+                let result = google(notification, play_subscription(state, expires_in_days)).await;
+                assert_eq!(result.is_ok(), accepted, "{state}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn google_renewal_needs_an_entitled_subscription_at_the_store() {
+        for (state, expires_in_days, accepted) in [
+            ("SUBSCRIPTION_STATE_ACTIVE", 30, true),
+            ("SUBSCRIPTION_STATE_IN_GRACE_PERIOD", 3, true),
+            ("SUBSCRIPTION_STATE_EXPIRED", -1, false),
+            ("SUBSCRIPTION_STATE_ON_HOLD", 30, false),
+        ] {
+            let result = google(
+                play_subscription_notification(RENEWED),
+                play_subscription(state, expires_in_days),
+            )
+            .await;
+            assert_eq!(result.is_ok(), accepted, "{state}");
+        }
+    }
+
+    #[tokio::test]
+    async fn google_one_time_void_needs_a_cancelled_or_refunded_purchase_at_the_store() {
+        for (state, offer, accepted) in [
+            (
+                "PURCHASED",
+                json!({ "quantity": 1, "refundableQuantity": 1 }),
+                false,
+            ),
+            ("PURCHASED", json!({}), false),
+            ("PENDING", json!({}), false),
+            ("CANCELLED", json!({}), true),
+            (
+                "PURCHASED",
+                json!({ "quantity": 3, "refundableQuantity": 2 }),
+                true,
+            ),
+            ("PURCHASED", json!({ "refundableQuantity": 0 }), true),
+        ] {
+            let result = google(
+                play_voided_notification(ONE_TIME),
+                play_product(state, offer.clone()),
+            )
+            .await;
+            assert_eq!(result.is_ok(), accepted, "{state} {offer}");
+        }
+    }
+}

@@ -1,0 +1,142 @@
+use async_trait::async_trait;
+use fractic_server_error::{define_internal_error, define_sensitive_error, ServerError};
+
+use crate::internal::{
+    rsc::iap::data::models::{
+        app_store_server_api::jws_transaction_decoded_payload_model::JwsTransactionDecodedPayloadModel,
+        google_play_developer_api::{
+            product_purchase_model::ProductPurchaseModel,
+            subscription_purchase_v2_model::SubscriptionPurchaseV2Model,
+        },
+    },
+    rsc::iap::domain::entities::{
+        iap_details::{IapDetails, IapTypeSpecificDetails},
+        iap_product_id::{private::IapProductId, IapConsumableId},
+        iap_purchase_id::IapPurchaseId,
+        iap_update_notification::IapUpdateNotification,
+    },
+};
+
+// General.
+define_sensitive_error!(
+    NotActive,
+    "In-app-purchase exists, but is not currently valid / active."
+);
+
+// Google workload identity federation.
+define_internal_error!(
+    GoogleWorkloadIdentityError,
+    "Error getting a Google access token by workload identity federation ({step}): {details}.",
+    { step: &str, details: &str }
+);
+
+// Google Play Developer API.
+define_internal_error!(
+    GooglePlayDeveloperApiError,
+    "Error calling Google Play Developer API '{function_name}': {details}.",
+    { function_name: &str, details: &str }
+);
+define_internal_error!(
+    GooglePlayDeveloperApiInvalidResponse,
+    "Invalid response from Google Play Developer API: {details}.",
+    { details: &str }
+);
+
+// Google Cloud RTDN Notifications.
+define_internal_error!(
+    GoogleCloudRtdnNotificationParseError,
+    "Error parsing Google Cloud RTDN notification: {details}.",
+    { details: &str }
+);
+
+// App Store Server API.
+define_internal_error!(
+    AppStoreServerApiKeyInvalid,
+    "Invalid App Store Server API key: {details}.",
+    { details: &str }
+);
+define_internal_error!(
+    AppStoreServerApiError,
+    "Error calling App Store Server API '{function_name}': {details}.",
+    { function_name: &str, details: &str }
+);
+define_internal_error!(
+    AppStoreServerApiInvalidResponse,
+    "Invalid response from App Store Server API: {details}.",
+    { details: &str }
+);
+
+// App Store Server Notifications.
+define_internal_error!(
+    AppStoreServerNotificationParseError,
+    "Error parsing App Store Server notification."
+);
+
+// Server notifications.
+define_sensitive_error!(
+    NotificationNotConfirmedByStore,
+    "The store's own record does not show what the notification reports ({details}).",
+    { details: &str }
+);
+
+// JWS / JWT decoding and signature verification.
+define_sensitive_error!(
+    InvalidGoogleSignature,
+    "Unable to verify the message was signed by Google (invalid component: {invalid_component}).",
+    { invalid_component: &str }
+);
+define_sensitive_error!(
+    InvalidAppleSignature,
+    "Unable to verify the message was signed by Apple (invalid component: {invalid_component}).",
+    { invalid_component: &str }
+);
+define_sensitive_error!(
+    InvalidJws,
+    "Unable to decode JWS payload: {details}.",
+    { details: &str }
+);
+
+pub trait TypedProductId: IapProductId {
+    type DetailsType: IapTypeSpecificDetails;
+
+    fn extract_details_from_apple_transaction(
+        m: &JwsTransactionDecodedPayloadModel,
+    ) -> Result<Self::DetailsType, ServerError>;
+
+    fn extract_details_from_google_product_purchase(
+        m: &ProductPurchaseModel,
+    ) -> Result<Self::DetailsType, ServerError>;
+
+    fn extract_details_from_google_subscription_purchase(
+        m: &SubscriptionPurchaseV2Model,
+    ) -> Result<Self::DetailsType, ServerError>;
+}
+
+#[async_trait]
+pub trait IapRepository: Send + Sync {
+    async fn verify_and_get_details<T: TypedProductId>(
+        &self,
+        product_id: T,
+        purchase_id: IapPurchaseId,
+        include_price_info: bool,
+    ) -> Result<IapDetails<T::DetailsType>, ServerError>;
+
+    async fn consume(
+        &self,
+        product_id: IapConsumableId,
+        purchase_id: IapPurchaseId,
+    ) -> Result<(), ServerError>;
+
+    async fn parse_apple_notification(
+        &self,
+        body: &str,
+    ) -> Result<IapUpdateNotification, ServerError>;
+
+    async fn parse_google_notification(
+        &self,
+        authorization_header: &str,
+        body: &str,
+    ) -> Result<IapUpdateNotification, ServerError>;
+
+    async fn request_apple_test_notification(&self, sandbox: bool) -> Result<String, ServerError>;
+}
