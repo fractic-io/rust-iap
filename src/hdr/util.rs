@@ -2,18 +2,22 @@ use fractic_server_error::ServerError;
 
 use crate::internal::{
     cfg::IapCtxView,
-    rsc::iap::data::repositories_impl::iap_repository_impl::IapRepositoryImpl,
-    rsc::iap::domain::{
+    rsc::iap::{
         entities::{
             iap_details::IapDetails, iap_product_id::IapConsumableId,
             iap_purchase_id::IapPurchaseId, iap_update_notification::IapUpdateNotification,
         },
-        repositories::iap_repository::{IapRepository, TypedProductId},
+        repositories::iap_repository::{DefaultIapRepository, IapRepository as _, TypedProductId},
     },
 };
 
+// Public interface.
+// ----------------------------------------------------------------------------
+
+/// Verifies purchases and server notifications from the App Store and Google
+/// Play.
 pub struct IapUtil {
-    iap_repository: IapRepositoryImpl,
+    iap_repository: DefaultIapRepository,
 }
 
 impl IapUtil {
@@ -104,23 +108,23 @@ impl IapUtil {
 }
 
 impl IapUtil {
+    /// Builds the util from the Apple credentials and Google service account
+    /// in `ctx`.
     pub async fn from_context(
         ctx: &dyn IapCtxView,
         application_id: impl Into<String>,
         aud_claim: impl Into<String>,
     ) -> Result<Self, ServerError> {
-        Ok(Self {
-            iap_repository: IapRepositoryImpl::new(
-                application_id,
-                aud_claim,
-                ctx.apple_api_key(),
-                ctx.apple_key_id(),
-                ctx.apple_issuer_id(),
-                ctx.google_workload_identity_audience(),
-                ctx.google_service_account(),
-            )
-            .await?,
-        })
+        Self::from_values(
+            application_id,
+            aud_claim,
+            ctx.apple_api_key(),
+            ctx.apple_key_id(),
+            ctx.apple_issuer_id(),
+            ctx.google_workload_identity_audience(),
+            ctx.google_service_account(),
+        )
+        .await
     }
 
     pub async fn from_values(
@@ -133,7 +137,7 @@ impl IapUtil {
         google_service_account: &str,
     ) -> Result<Self, ServerError> {
         Ok(Self {
-            iap_repository: IapRepositoryImpl::new(
+            iap_repository: DefaultIapRepository::new(
                 application_id,
                 expected_aud,
                 apple_api_key,
