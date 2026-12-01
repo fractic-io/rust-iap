@@ -1,15 +1,15 @@
 use fractic_server_error::ServerError;
 
-use crate::{
-    data::repositories::iap_repository_impl::IapRepositoryImpl,
-    domain::{
+use crate::internal::{
+    cfg::IapCtxView,
+    rsc::iap::data::repositories_impl::iap_repository_impl::IapRepositoryImpl,
+    rsc::iap::domain::{
         entities::{
             iap_details::IapDetails, iap_product_id::IapConsumableId,
             iap_purchase_id::IapPurchaseId, iap_update_notification::IapUpdateNotification,
         },
         repositories::iap_repository::{IapRepository, TypedProductId},
     },
-    IapCtxView,
 };
 
 pub struct IapUtil {

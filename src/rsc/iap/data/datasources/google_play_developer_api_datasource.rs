@@ -6,12 +6,14 @@ use reqwest::header::{AUTHORIZATION, CONTENT_LENGTH};
 use serde::de::DeserializeOwned;
 use yup_oauth2::{parse_service_account_key, ServiceAccountAuthenticator};
 
-use crate::{
-    data::models::google_play_developer_api::{
+use crate::internal::{
+    rsc::iap::data::models::google_play_developer_api::{
         in_app_product_model::InAppProductModel, product_purchase_model::ProductPurchaseModel,
         subscription_purchase_v2_model::SubscriptionPurchaseV2Model,
     },
-    errors::{GooglePlayDeveloperApiError, GooglePlayDeveloperApiKeyInvalid},
+    rsc::iap::domain::repositories::iap_repository::{
+        GooglePlayDeveloperApiError, GooglePlayDeveloperApiKeyInvalid,
+    },
 };
 
 #[derive(Debug, Clone, Copy)]

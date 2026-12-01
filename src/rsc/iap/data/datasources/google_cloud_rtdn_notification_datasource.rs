@@ -2,14 +2,14 @@ use async_trait::async_trait;
 use base64::{prelude::BASE64_STANDARD, Engine as _};
 use fractic_server_error::ServerError;
 
-use crate::{
-    data::{
-        datasources::utils::validate_google_header,
+use crate::internal::{
+    rsc::iap::data::{
+        datasources::signature_verification::validate_google_header,
         models::google_cloud_rtdn_notifications::{
             developer_notification_model::DeveloperNotificationModel, pub_sub_model::PubSubModel,
         },
     },
-    errors::GoogleCloudRtdnNotificationParseError,
+    rsc::iap::domain::repositories::iap_repository::GoogleCloudRtdnNotificationParseError,
 };
 
 #[async_trait]
