@@ -533,6 +533,18 @@ impl NotificationDetails {
                     else {
                         return expected_data_missing_err();
                     };
+                    let is_refund_reversal =
+                        notification.notification_type == an::NotificationType::RefundReversed;
+                    // A refund of a one-time purchase can be reversed as well,
+                    // but this crate reports nothing that restores one.
+                    if is_refund_reversal
+                        && !matches!(
+                            reported.transaction_type,
+                            at::TransactionType::AutoRenewableSubscription
+                        )
+                    {
+                        return Ok(NotificationDetails::Other);
+                    }
                     let renewal_id =
                         if notification.notification_type == an::NotificationType::DidRenew {
                             Some(
@@ -543,10 +555,17 @@ impl NotificationDetails {
                         } else {
                             None
                         };
+                    // A reversed refund restores a period that may have
+                    // ended since; only a still revoked subscription denies it.
+                    let expected: &[an::SubscriptionStatus] = if is_refund_reversal {
+                        &[Active, BillingGracePeriod, BillingRetry, Expired]
+                    } else {
+                        &[Active, BillingGracePeriod]
+                    };
                     let latest = app_store_subscription(
                         app_store_server_api_datasource,
                         &reported,
-                        &[Active, BillingGracePeriod],
+                        expected,
                     )
                     .await?;
                     NotificationDetails::SubscriptionExpiryChanged {
@@ -1391,6 +1410,40 @@ mod tests {
             subscription_period("2", -1),
         );
         assert!(apple("DID_RENEW", reported, ended).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn apple_refund_reversal_needs_an_unrevoked_subscription_at_the_store() {
+        let reported = subscription_period("1", -1);
+        for (status, accepted) in [
+            (an::SubscriptionStatus::Active, true),
+            (an::SubscriptionStatus::BillingGracePeriod, true),
+            (an::SubscriptionStatus::BillingRetry, true),
+            (an::SubscriptionStatus::Expired, true),
+            (an::SubscriptionStatus::Revoked, false),
+        ] {
+            let latest = subscription_period("1", -1);
+            let result = apple(
+                "REFUND_REVERSED",
+                reported.clone(),
+                app_store_subscription_is(status, latest),
+            )
+            .await;
+            assert_eq!(result.is_ok(), accepted, "{status:?}");
+        }
+
+        for one_time in ["Consumable", "Non-Consumable"] {
+            assert!(matches!(
+                apple(
+                    "REFUND_REVERSED",
+                    transaction(one_time, "1", json!({})),
+                    AppStore::default()
+                )
+                .await
+                .unwrap(),
+                NotificationDetails::Other
+            ));
+        }
     }
 
     // Google Play.
