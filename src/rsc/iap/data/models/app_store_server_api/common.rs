@@ -1,4 +1,7 @@
-#![allow(dead_code)]
+#![allow(
+    dead_code,
+    reason = "mirrors the App Store Server API in full; the crate reads only some fields"
+)]
 
 use serde::Deserialize;
 use serde_repr::Deserialize_repr;

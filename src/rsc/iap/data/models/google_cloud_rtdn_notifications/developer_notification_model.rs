@@ -1,4 +1,7 @@
-#![allow(dead_code)]
+#![allow(
+    dead_code,
+    reason = "mirrors Play real-time developer notifications in full; the crate reads only some fields"
+)]
 
 use chrono::{DateTime, Utc};
 use serde::Deserialize;
