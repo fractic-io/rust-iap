@@ -9,6 +9,7 @@ use crate::internal::{
             subscription_purchase_v2_model::SubscriptionPurchaseV2Model,
         },
     },
+    rsc::iap::data::repositories_impl::iap_repository_impl::IapRepositoryImpl,
     rsc::iap::domain::entities::{
         iap_details::{IapDetails, IapTypeSpecificDetails},
         iap_product_id::{private::IapProductId, IapConsumableId},
@@ -140,3 +141,10 @@ pub trait IapRepository: Send + Sync {
 
     async fn request_apple_test_notification(&self, sandbox: bool) -> Result<String, ServerError>;
 }
+
+// Default implementation.
+// ----------------------------------------------------------------------------
+
+/// The default implementation, named as a type so that it can be stored in a
+/// field: `IapRepository` has a generic method and cannot be used as `dyn`.
+pub(crate) type DefaultIapRepository = IapRepositoryImpl;

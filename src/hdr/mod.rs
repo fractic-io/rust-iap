@@ -12,6 +12,4 @@ pub mod errors {
     };
 }
 
-pub mod util {
-    pub use crate::internal::rsc::iap::repositories::IapUtil;
-}
+pub mod util;
