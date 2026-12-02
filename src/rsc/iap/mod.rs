@@ -1,6 +1,7 @@
 mod data {
     pub mod datasources;
     pub mod models;
+    pub mod processors;
     pub mod repositories_impl;
 }
 mod domain {
