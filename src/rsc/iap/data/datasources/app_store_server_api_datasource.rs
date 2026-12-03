@@ -17,7 +17,7 @@ use crate::internal::{
         processors::apple_jws::validate_and_parse_apple_jws,
     },
     rsc::iap::domain::repositories::iap_repository::{
-        AppStoreServerApiError, AppStoreServerApiKeyInvalid,
+        AppStoreNotConfigured, AppStoreServerApiError, AppStoreServerApiKeyInvalid,
     },
 };
 
@@ -53,7 +53,9 @@ pub(crate) trait AppStoreServerApiDatasource: Send + Sync {
 }
 
 pub(crate) struct AppStoreServerApiDatasourceImpl {
-    jwt_token: String,
+    /// `None` when the datasource was built without App Store credentials:
+    /// every callout then fails with `AppStoreNotConfigured`.
+    jwt_token: Option<String>,
     expected_aud: String,
 }
 
@@ -141,9 +143,17 @@ impl AppStoreServerApiDatasourceImpl {
         expected_aud: String,
     ) -> Result<Self, ServerError> {
         Ok(Self {
-            jwt_token: Self::build_jwt_token(api_key, key_id, issuer_id, bundle_id).await?,
+            jwt_token: Some(Self::build_jwt_token(api_key, key_id, issuer_id, bundle_id).await?),
             expected_aud,
         })
+    }
+
+    /// A datasource for an app that is not on the App Store.
+    pub(crate) fn unconfigured() -> Self {
+        Self {
+            jwt_token: None,
+            expected_aud: String::new(),
+        }
     }
 
     async fn build_jwt_token(
@@ -212,10 +222,14 @@ impl AppStoreServerApiDatasourceImpl {
         function_name: &str,
         method: Method,
     ) -> Result<T, ServerError> {
+        let jwt_token = self
+            .jwt_token
+            .as_ref()
+            .ok_or_else(|| AppStoreNotConfigured::new(function_name))?;
         let client = reqwest::Client::new();
         let builder = client.request(method, url);
         let response = builder
-            .header(AUTHORIZATION, format!("Bearer {}", self.jwt_token))
+            .header(AUTHORIZATION, format!("Bearer {jwt_token}"))
             .send()
             .await
             .map_err(|e| {
@@ -237,5 +251,23 @@ impl AppStoreServerApiDatasourceImpl {
                 &e,
             )
         })
+    }
+}
+
+// Tests.
+// ----------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn an_unconfigured_datasource_refuses_every_callout() {
+        let datasource = AppStoreServerApiDatasourceImpl::unconfigured();
+
+        let error = datasource.get_transaction_info("tx").await.unwrap_err();
+        assert!(format!("{error:?}").contains("AppStoreNotConfigured"));
+        let error = datasource.request_test_notification(true).await.unwrap_err();
+        assert!(format!("{error:?}").contains("AppStoreNotConfigured"));
     }
 }

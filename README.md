@@ -90,6 +90,11 @@ let iap = IapUtil::from_values(
 ).await?;
 ```
 
+An app that is on Google Play only has no Apple credentials to give. Build the
+util with `IapUtil::for_google_play(application_id, expected_aud,
+google_workload_identity_audience, google_service_account)`: calls that need
+the App Store then fail with `AppStoreNotConfigured`.
+
 ---
 
 ## Google credentials

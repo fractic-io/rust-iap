@@ -250,6 +250,31 @@ impl IapRepositoryImpl {
             application_id,
         })
     }
+
+    /// For an app that is on Google Play only: the App Store operations fail
+    /// with `AppStoreNotConfigured`.
+    pub(crate) async fn new_google_play(
+        application_id: impl Into<String>,
+        expected_aud: impl Into<String>,
+        google_workload_identity_audience: &str,
+        google_service_account: &str,
+    ) -> Self {
+        let expected_aud = expected_aud.into();
+        Self {
+            app_store_server_api_datasource: AppStoreServerApiDatasourceImpl::unconfigured(),
+            app_store_server_notification_datasource: AppStoreServerNotificationDatasourceImpl::new(
+                expected_aud.clone(),
+            ),
+            google_play_developer_api_datasource: GooglePlayDeveloperApiDatasourceImpl::new(
+                google_workload_identity_audience,
+                google_service_account,
+            )
+            .await,
+            google_cloud_rtdn_notification_datasource:
+                GoogleCloudRtdnNotificationDatasourceImpl::new(expected_aud),
+            application_id: application_id.into(),
+        }
+    }
 }
 
 impl<U: IapTypeSpecificDetails> IapDetails<U> {

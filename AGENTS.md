@@ -16,14 +16,14 @@ included. `res/trust/` holds the one certificate Apple's JWS chains are
 trusted under, Apple Root CA G3, which `data/processors/apple_jws.rs` checks
 against.
 
-Flow: `IapUtil::from_context` / `from_values` builds an `IapRepositoryImpl`
-wiring the Apple and Google datasources; `verify_and_get_details` →
-`IapRepository` → datasource (`app_store_server_api` /
-`google_play_developer_api`) → raw JSON / JWS models → `IapDetails<T>`;
-`parse_*_notification` validates the signature (Google JWK set, Apple JWS), then
-reads the purchase from the store's API and builds the `IapUpdateNotification`
-from that answer (`_/domain_knowledge.md`, "Security"); `consume` delegates to
-Google Play, a no-op for Apple by contract.
+Flow: `IapUtil::from_context` / `from_values` (`for_google_play` for an app
+without App Store credentials) builds an `IapRepositoryImpl` wiring the Apple
+and Google datasources; `verify_and_get_details` → `IapRepository` → datasource
+(`app_store_server_api` / `google_play_developer_api`) → raw JSON / JWS models →
+`IapDetails<T>`; `parse_*_notification` validates the signature (Google JWK set,
+Apple JWS), then reads the purchase from the store's API and builds the
+`IapUpdateNotification` from that answer (`_/domain_knowledge.md`, "Security");
+`consume` delegates to Google Play, a no-op for Apple by contract.
 
 - Keep `cargo clippy --all-targets --all-features -- -D warnings` clean.
 - A new platform is a datasource module implementing the HTTP contract,

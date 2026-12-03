@@ -149,4 +149,25 @@ impl IapUtil {
             .await?,
         })
     }
+
+    /// Builds the util for an app that is on Google Play only, which has no
+    /// App Store credentials. A call that needs the App Store (a purchase with
+    /// an `AppStoreTransactionId`, an Apple notification) fails with
+    /// `AppStoreNotConfigured`.
+    pub async fn for_google_play(
+        application_id: impl Into<String>,
+        expected_aud: impl Into<String>,
+        google_workload_identity_audience: &str,
+        google_service_account: &str,
+    ) -> Self {
+        Self {
+            iap_repository: DefaultIapRepository::new_google_play(
+                application_id,
+                expected_aud,
+                google_workload_identity_audience,
+                google_service_account,
+            )
+            .await,
+        }
+    }
 }

@@ -52,6 +52,11 @@ define_internal_error!(
 
 // App Store Server API.
 define_internal_error!(
+    AppStoreNotConfigured,
+    "'{function_name}' needs the App Store Server API, but the util was built for Google Play only.",
+    { function_name: &str }
+);
+define_internal_error!(
     AppStoreServerApiKeyInvalid,
     "Invalid App Store Server API key: {details}.",
     { details: &str }
