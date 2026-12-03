@@ -33,10 +33,10 @@ impl IapUtil {
     /// `PurchaseOfAnotherProduct` if it is not a purchase of `product_id` in
     /// this application.
     ///
-    /// A purchase made in the store's test environment (an App Store sandbox
-    /// or TestFlight purchase, a Google Play license tester's purchase) is
-    /// verified like any other and reported with `is_sandbox`; whether it
-    /// grants anything is the caller's decision.
+    /// A purchase made in the store's test environment (App Store sandbox or
+    /// TestFlight, a Google Play license tester) is verified like any other
+    /// and reported with `is_sandbox`. Whether it grants anything is the
+    /// caller's decision.
     pub async fn verify_and_get_details<T: TypedProductId>(
         &self,
         product_id: T,

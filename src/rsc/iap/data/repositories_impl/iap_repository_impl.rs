@@ -931,9 +931,6 @@ impl NotificationDetails {
 
 // Internal: What a purchase is of.
 // ----------------------------------------------------------------------------
-//
-// The stores find a purchase by its id alone (Google Play's one-time products
-// excepted), so what it bought is checked against what was requested.
 
 impl at::JwsTransactionDecodedPayloadModel {
     fn ensure_purchase_of(&self, bundle_id: &str, sku: &str) -> Result<(), ServerError> {
