@@ -28,8 +28,15 @@ impl IapUtil {
     /// also be populated. For Google Play purchases, this requires an
     /// additional callout.
     ///
-    /// This callout will fail if the purchase does not exist, or if it is not
-    /// in an active state (ex. voided or subscription cancelled).
+    /// This callout will fail if the purchase does not exist, if it is not
+    /// in an active state (ex. voided or subscription cancelled), or with
+    /// `PurchaseOfAnotherProduct` if it is not a purchase of `product_id` in
+    /// this application.
+    ///
+    /// A purchase made in the store's test environment (an App Store sandbox
+    /// or TestFlight purchase, a Google Play license tester's purchase) is
+    /// verified like any other and reported with `is_sandbox`; whether it
+    /// grants anything is the caller's decision.
     pub async fn verify_and_get_details<T: TypedProductId>(
         &self,
         product_id: T,

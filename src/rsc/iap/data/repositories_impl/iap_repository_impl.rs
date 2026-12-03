@@ -30,6 +30,7 @@ use crate::internal::{
     rsc::iap::domain::repositories::iap_repository::{
         AppStoreServerApiInvalidResponse, GoogleCloudRtdnNotificationParseError,
         GooglePlayDeveloperApiInvalidResponse, NotActive, NotificationNotConfirmedByStore,
+        PurchaseOfAnotherProduct,
     },
     rsc::iap::domain::{
         entities::{
@@ -90,6 +91,7 @@ where
                     .app_store_server_api_datasource
                     .get_transaction_info(transaction_id)
                     .await?;
+                m.ensure_purchase_of(&self.application_id, product_id.sku())?;
                 IapDetails::from_apple_transaction::<T>(m, include_price_info)?
             }
             IapPurchaseId::GooglePlayPurchaseToken(token) => {
@@ -99,6 +101,7 @@ where
                             .google_play_developer_api_datasource
                             .get_product_purchase(&self.application_id, product_id.sku(), token)
                             .await?;
+                        m.ensure_purchase_of(product_id.sku())?;
                         let p = if include_price_info {
                             Some(
                                 self.google_play_developer_api_datasource
@@ -114,7 +117,8 @@ where
                         let m = self
                             .google_play_developer_api_datasource
                             .get_subscription_purchase_v2(&self.application_id, token)
-                            .await?;
+                            .await?
+                            .narrowed_to(product_id.sku())?;
                         // Price info not available for subscriptions.
                         //
                         // This would technically be possible with the
@@ -925,6 +929,51 @@ impl NotificationDetails {
     }
 }
 
+// Internal: What a purchase is of.
+// ----------------------------------------------------------------------------
+//
+// The stores find a purchase by its id alone (Google Play's one-time products
+// excepted), so what it bought is checked against what was requested.
+
+impl at::JwsTransactionDecodedPayloadModel {
+    fn ensure_purchase_of(&self, bundle_id: &str, sku: &str) -> Result<(), ServerError> {
+        if self.bundle_id != bundle_id || self.product_id != sku {
+            return Err(PurchaseOfAnotherProduct::new(&format!(
+                "'{}' of app '{}', not '{sku}' of app '{bundle_id}'",
+                self.product_id, self.bundle_id
+            )));
+        }
+        Ok(())
+    }
+}
+
+impl gp::ProductPurchaseModel {
+    /// Google answers only for the SKU in the request, and may leave the
+    /// product id out of the answer.
+    fn ensure_purchase_of(&self, sku: &str) -> Result<(), ServerError> {
+        match &self.product_id {
+            Some(product_id) if product_id != sku => Err(PurchaseOfAnotherProduct::new(&format!(
+                "'{product_id}', not '{sku}'"
+            ))),
+            _ => Ok(()),
+        }
+    }
+}
+
+impl gs::SubscriptionPurchaseV2Model {
+    /// The subscription with only its line items of `sku`, so that the state
+    /// and expiry read from it are those of that product.
+    fn narrowed_to(mut self, sku: &str) -> Result<Self, ServerError> {
+        self.line_items.retain(|li| li.product_id == sku);
+        if self.line_items.is_empty() {
+            return Err(PurchaseOfAnotherProduct::new(&format!(
+                "subscription has no line item of '{sku}'"
+            )));
+        }
+        Ok(self)
+    }
+}
+
 // Internal: What the store says.
 // ----------------------------------------------------------------------------
 
@@ -1107,6 +1156,7 @@ mod tests {
     struct Play {
         subscription: Option<Value>,
         product: Option<Value>,
+        product_v1: Option<Value>,
     }
 
     #[async_trait]
@@ -1117,7 +1167,7 @@ mod tests {
             _product_id: &str,
             _token: &str,
         ) -> Result<gp::ProductPurchaseModel, ServerError> {
-            unreachable!()
+            Ok(parsed(self.product_v1.as_ref().unwrap()))
         }
 
         async fn get_product_purchase_v2(
@@ -1222,6 +1272,26 @@ mod tests {
         .map(|notification| notification.details)
     }
 
+    async fn verify<T: TypedProductId>(
+        product_id: T,
+        purchase_id: IapPurchaseId,
+        app_store: AppStore,
+        play: Play,
+    ) -> Result<IapDetails<T::DetailsType>, ServerError> {
+        IapRepositoryImpl {
+            app_store_server_api_datasource: app_store,
+            app_store_server_notification_datasource: AppleNotification {
+                notification_type: "TEST",
+                transaction: json!({}),
+            },
+            google_play_developer_api_datasource: play,
+            google_cloud_rtdn_notification_datasource: GoogleNotification(json!({})),
+            application_id: "app".to_owned(),
+        }
+        .verify_and_get_details(product_id, purchase_id, false)
+        .await
+    }
+
     // Fixtures.
     // ------------------------------------------------------------------------
 
@@ -1304,6 +1374,42 @@ mod tests {
             product: Some(json!({
                 "productLineItem": [{ "productId": "product", "productOfferDetails": offer }],
                 "purchaseStateContext": { "purchaseState": state },
+            })),
+            ..Default::default()
+        }
+    }
+
+    fn app_store_has(transaction: Value) -> AppStore {
+        AppStore {
+            transactions: HashMap::from([("1", transaction)]),
+            ..Default::default()
+        }
+    }
+
+    fn apple_purchase() -> IapPurchaseId {
+        IapPurchaseId::AppStoreTransactionId("1".to_owned())
+    }
+
+    fn play_purchase() -> IapPurchaseId {
+        IapPurchaseId::GooglePlayPurchaseToken("token".to_owned())
+    }
+
+    fn play_subscription_of(line_items: Value) -> Play {
+        let mut play = play_subscription("SUBSCRIPTION_STATE_ACTIVE", 30);
+        play.subscription.as_mut().unwrap()["lineItems"] = line_items;
+        play
+    }
+
+    fn play_product_v1(product_id: &str) -> Play {
+        Play {
+            product_v1: Some(json!({
+                "purchaseTimeMillis": millis(-1).to_string(),
+                "purchaseState": 0,
+                "consumptionState": 0,
+                "orderId": "order",
+                "acknowledgementState": 1,
+                "productId": product_id,
+                "regionCode": "US",
             })),
             ..Default::default()
         }
@@ -1446,8 +1552,132 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn apple_purchase_unlocks_only_its_own_product() {
+        let bought = || app_store_has(transaction("Non-Consumable", "1", json!({})));
+        assert!(verify(
+            IapNonConsumableId("product".to_owned()),
+            apple_purchase(),
+            bought(),
+            Play::default()
+        )
+        .await
+        .is_ok());
+        assert!(verify(
+            IapNonConsumableId("other".to_owned()),
+            apple_purchase(),
+            bought(),
+            Play::default()
+        )
+        .await
+        .is_err());
+    }
+
+    #[tokio::test]
+    async fn apple_purchase_in_another_app_is_rejected() {
+        let store = app_store_has(transaction(
+            "Non-Consumable",
+            "1",
+            json!({ "bundleId": "other-app" }),
+        ));
+        assert!(verify(
+            IapNonConsumableId("product".to_owned()),
+            apple_purchase(),
+            store,
+            Play::default()
+        )
+        .await
+        .is_err());
+    }
+
+    #[tokio::test]
+    async fn apple_sandbox_purchase_is_accepted_and_reported() {
+        let store = app_store_has(transaction(
+            "Non-Consumable",
+            "1",
+            json!({ "environment": "Sandbox" }),
+        ));
+        let details = verify(
+            IapNonConsumableId("product".to_owned()),
+            apple_purchase(),
+            store,
+            Play::default(),
+        )
+        .await
+        .unwrap();
+        assert!(details.is_sandbox);
+    }
+
     // Google Play.
     // ------------------------------------------------------------------------
+
+    #[tokio::test]
+    async fn google_subscription_unlocks_only_its_own_product() {
+        let line_item = |product_id: &str, expires_in_days: i64| {
+            json!({
+                "productId": product_id,
+                "expiryTime": (Utc::now() + Duration::days(expires_in_days)).to_rfc3339(),
+            })
+        };
+        let subscribed = || play_subscription_of(json!([line_item("product", 30)]));
+        assert!(verify(
+            IapSubscriptionId("product".to_owned()),
+            play_purchase(),
+            AppStore::default(),
+            subscribed()
+        )
+        .await
+        .is_ok());
+        assert!(verify(
+            IapSubscriptionId("other".to_owned()),
+            play_purchase(),
+            AppStore::default(),
+            subscribed()
+        )
+        .await
+        .is_err());
+
+        // The state and expiry are those of the requested product's line item.
+        let mixed =
+            || play_subscription_of(json!([line_item("product", -1), line_item("other", 30)]));
+        assert!(verify(
+            IapSubscriptionId("product".to_owned()),
+            play_purchase(),
+            AppStore::default(),
+            mixed()
+        )
+        .await
+        .is_err());
+        let details = verify(
+            IapSubscriptionId("other".to_owned()),
+            play_purchase(),
+            AppStore::default(),
+            mixed(),
+        )
+        .await
+        .unwrap();
+        assert!(details.type_specific_details.expiration_time > Utc::now());
+    }
+
+    #[tokio::test]
+    async fn google_product_unlocks_only_its_own_product() {
+        assert!(verify(
+            IapNonConsumableId("product".to_owned()),
+            play_purchase(),
+            AppStore::default(),
+            play_product_v1("product")
+        )
+        .await
+        .is_ok());
+        assert!(verify(
+            IapNonConsumableId("product".to_owned()),
+            play_purchase(),
+            AppStore::default(),
+            play_product_v1("other")
+        )
+        .await
+        .is_err());
+    }
 
     #[tokio::test]
     async fn google_expiry_needs_an_ended_subscription_at_the_store() {
