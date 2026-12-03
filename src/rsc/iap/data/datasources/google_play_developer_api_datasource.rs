@@ -2,7 +2,10 @@ use std::any::TypeId;
 
 use async_trait::async_trait;
 use fractic_server_error::ServerError;
-use reqwest::header::{AUTHORIZATION, CONTENT_LENGTH};
+use reqwest::{
+    header::{AUTHORIZATION, CONTENT_LENGTH},
+    Method,
+};
 use serde::de::DeserializeOwned;
 
 use crate::internal::{
@@ -16,12 +19,6 @@ use crate::internal::{
     },
     rsc::iap::domain::repositories::iap_repository::GooglePlayDeveloperApiError,
 };
-
-#[derive(Debug, Clone, Copy)]
-enum Method {
-    Post,
-    Get,
-}
 
 #[async_trait]
 pub(crate) trait GooglePlayDeveloperApiDatasource: Send + Sync {
@@ -125,7 +122,7 @@ where
         token: &str,
     ) -> Result<ProductPurchaseModel, ServerError> {
         let url = format!("https://androidpublisher.googleapis.com/androidpublisher/v3/applications/{package_name}/purchases/products/{product_id}/tokens/{token}");
-        self.callout(&url, "purchases.products.get", Method::Get)
+        self.callout(&url, "purchases.products.get", Method::GET)
             .await
     }
 
@@ -138,7 +135,7 @@ where
         self.callout(
             &url,
             "purchases.productsv2.getproductpurchasev2",
-            Method::Get,
+            Method::GET,
         )
         .await
     }
@@ -149,7 +146,7 @@ where
         token: &str,
     ) -> Result<SubscriptionPurchaseV2Model, ServerError> {
         let url = format!("https://androidpublisher.googleapis.com/androidpublisher/v3/applications/{package_name}/purchases/subscriptionsv2/tokens/{token}");
-        self.callout(&url, "purchases.subscriptionsv2.get", Method::Get)
+        self.callout(&url, "purchases.subscriptionsv2.get", Method::GET)
             .await
     }
 
@@ -159,7 +156,7 @@ where
         sku: &str,
     ) -> Result<InAppProductModel, ServerError> {
         let url = format!("https://androidpublisher.googleapis.com/androidpublisher/v3/applications/{package_name}/inappproducts/{sku}");
-        self.callout(&url, "inappproducts.get", Method::Get).await
+        self.callout(&url, "inappproducts.get", Method::GET).await
     }
 
     async fn consume_product_purchase(
@@ -169,7 +166,7 @@ where
         token: &str,
     ) -> Result<(), ServerError> {
         let url = format!("https://androidpublisher.googleapis.com/androidpublisher/v3/applications/{package_name}/purchases/products/{product_id}/tokens/{token}:consume");
-        self.callout(&url, "purchases.products.consume", Method::Post)
+        self.callout(&url, "purchases.products.consume", Method::POST)
             .await
     }
 }
@@ -200,10 +197,7 @@ where
         method: Method,
     ) -> Result<T, ServerError> {
         let client = reqwest::Client::new();
-        let builder = match method {
-            Method::Post => client.post(url),
-            Method::Get => client.get(url),
-        };
+        let builder = client.request(method, url);
         let access_token = self
             .google_workload_identity_datasource
             .access_token()

@@ -1,11 +1,10 @@
 use async_trait::async_trait;
 use fractic_server_error::ServerError;
-use reqwest::header::AUTHORIZATION;
+use reqwest::{header::AUTHORIZATION, Method};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 
 use crate::internal::{
     rsc::iap::data::{
-        datasources::signature_verification::validate_and_parse_apple_jws,
         models::{
             app_store_server_api::{
                 jws_transaction_decoded_payload_model::JwsTransactionDecodedPayloadModel,
@@ -15,17 +14,12 @@ use crate::internal::{
             },
             app_store_server_notifications::response_body_v2_decoded_payload_model::SubscriptionStatus,
         },
+        processors::apple_jws::validate_and_parse_apple_jws,
     },
     rsc::iap::domain::repositories::iap_repository::{
         AppStoreServerApiError, AppStoreServerApiKeyInvalid,
     },
 };
-
-#[derive(Debug, Clone, Copy)]
-enum Method {
-    Post,
-    Get,
-}
 
 #[async_trait]
 pub(crate) trait AppStoreServerApiDatasource: Send + Sync {
@@ -80,7 +74,7 @@ impl AppStoreServerApiDatasource for AppStoreServerApiDatasourceImpl {
                 &production_url,
                 &sandbox_url,
                 "GetTransactionInfo",
-                Method::Get,
+                Method::GET,
             )
             .await?;
         validate_and_parse_apple_jws(
@@ -105,7 +99,7 @@ impl AppStoreServerApiDatasource for AppStoreServerApiDatasourceImpl {
                 &production_url,
                 &sandbox_url,
                 "GetAllSubscriptionStatuses",
-                Method::Get,
+                Method::GET,
             )
             .await?;
         let subscription = response
@@ -132,7 +126,7 @@ impl AppStoreServerApiDatasource for AppStoreServerApiDatasourceImpl {
             true => "https://api.storekit-sandbox.itunes.apple.com/inApps/v1/notifications/test",
         };
         Ok(self
-            .callout::<SendTestNotificationResponse>(url, "RequestTestNotification", Method::Post)
+            .callout::<SendTestNotificationResponse>(url, "RequestTestNotification", Method::POST)
             .await?
             .test_notification_token)
     }
@@ -200,7 +194,10 @@ impl AppStoreServerApiDatasourceImpl {
         // fails, try checking the sandbox.
         //
         // If both fail, we will return the error from the production callout.
-        match self.callout(production_url, function_name, method).await {
+        match self
+            .callout(production_url, function_name, method.clone())
+            .await
+        {
             Ok(production_response) => Ok(production_response),
             Err(production_error) => match self.callout(sandbox_url, function_name, method).await {
                 Ok(sandbox_response) => Ok(sandbox_response),
@@ -216,10 +213,7 @@ impl AppStoreServerApiDatasourceImpl {
         method: Method,
     ) -> Result<T, ServerError> {
         let client = reqwest::Client::new();
-        let builder = match method {
-            Method::Post => client.post(url),
-            Method::Get => client.get(url),
-        };
+        let builder = client.request(method, url);
         let response = builder
             .header(AUTHORIZATION, format!("Bearer {}", self.jwt_token))
             .send()

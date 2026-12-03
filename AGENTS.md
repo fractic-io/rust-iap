@@ -10,10 +10,11 @@ process's AWS identity (`google_workload_identity_datasource`), never from a
 key. Layout: `src/_.rs` is the module map; `cfg/` holds the context view and
 constants; `rsc/iap` is the one resource, with `domain/{entities,repositories}`
 (the `IapRepository` trait and its errors) and
-`data/{datasources,models/<vendor api>,repositories_impl}`; `hdr/` is the
-public surface that `lib.rs` re-exports, `IapUtil` (`hdr/util.rs`) included.
-`res/trust/` holds the one certificate Apple's JWS chains are trusted under,
-Apple Root CA G3.
+`data/{datasources,models/<vendor api>,processors,repositories_impl}`; `hdr/`
+is the public surface that `lib.rs` re-exports, `IapUtil` (`hdr/util.rs`)
+included. `res/trust/` holds the one certificate Apple's JWS chains are
+trusted under, Apple Root CA G3, which `data/processors/apple_jws.rs` checks
+against.
 
 Flow: `IapUtil::from_context` / `from_values` builds an `IapRepositoryImpl`
 wiring the Apple and Google datasources; `verify_and_get_details` →

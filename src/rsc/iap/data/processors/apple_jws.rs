@@ -1,9 +1,6 @@
-use std::time::Duration;
-
 use base64::{prelude::BASE64_STANDARD, Engine as _};
 use fractic_server_error::{CriticalError, ServerError};
 use jsonwebtoken::decode_header;
-use jwtk::{jwk::RemoteJwksVerifier, OneOrMany};
 use once_cell::sync::Lazy;
 use openssl::{
     error::ErrorStack,
@@ -17,20 +14,17 @@ use serde::de::DeserializeOwned;
 use x509_parser::parse_x509_certificate;
 
 use crate::internal::{
-    cfg::{APPLE_OID_RECEIPT_SIGNING_LEAF, APPLE_OID_WWDR_INTERMEDIATE, GOOGLE_JWK_URL},
-    rsc::iap::domain::repositories::iap_repository::{
-        InvalidAppleSignature, InvalidGoogleSignature, InvalidJws,
-    },
+    cfg::{APPLE_OID_RECEIPT_SIGNING_LEAF, APPLE_OID_WWDR_INTERMEDIATE},
+    rsc::iap::domain::repositories::iap_repository::{InvalidAppleSignature, InvalidJws},
 };
+
+// Public interface.
+// ----------------------------------------------------------------------------
 
 static APPLE_TRUST_STORE: Lazy<Result<X509Store, ErrorStack>> = Lazy::new(|| {
     trust_store(include_bytes!(
         "../../../../../res/trust/AppleRootCA-G3.cer"
     ))
-});
-
-static GOOGLE_JWK_VERIFIER: Lazy<RemoteJwksVerifier> = Lazy::new(|| {
-    RemoteJwksVerifier::new(GOOGLE_JWK_URL.to_owned(), None, Duration::from_secs(300))
 });
 
 /// Validates that the jws is signed by Apple, and returns the payload parsed as
@@ -45,30 +39,7 @@ pub(crate) async fn validate_and_parse_apple_jws<T: DeserializeOwned>(
     validate_and_parse_jws(jws, expected_aud, trust_store)
 }
 
-/// Validates that the jwt is signed by Google.
-pub(crate) async fn validate_google_header(
-    authentication_header: &str,
-    expected_aud: &str,
-) -> Result<(), ServerError> {
-    let token = authentication_header.trim_start_matches("Bearer ").trim();
-    let result = GOOGLE_JWK_VERIFIER
-        .verify::<serde_json::Map<String, serde_json::Value>>(token)
-        .await
-        .map_err(|e| InvalidGoogleSignature::with_debug("token", &e))?;
-    let valid_aud = match result.claims().aud {
-        OneOrMany::One(ref aud) => aud == expected_aud,
-        OneOrMany::Vec(ref auds) => auds.iter().any(|aud| aud == expected_aud),
-    };
-    if !valid_aud {
-        return Err(InvalidGoogleSignature::with_debug(
-            "audience",
-            &result.claims(),
-        ));
-    }
-    Ok(())
-}
-
-// Internal: Apple JWS.
+// Internal: Certificate chain.
 // ----------------------------------------------------------------------------
 
 /// A store that trusts the one given root certificate (DER).
