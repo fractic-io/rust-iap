@@ -228,15 +228,49 @@ impl IapRepositoryImpl {
     ) -> Result<Self, ServerError> {
         let application_id = application_id.into();
         let expected_aud = expected_aud.into();
-        Ok(Self {
-            app_store_server_api_datasource: AppStoreServerApiDatasourceImpl::new(
-                apple_api_key,
-                apple_key_id,
-                apple_issuer_id,
-                &application_id,
-                expected_aud.clone(),
-            )
-            .await?,
+        let app_store_server_api_datasource = AppStoreServerApiDatasourceImpl::new(
+            apple_api_key,
+            apple_key_id,
+            apple_issuer_id,
+            &application_id,
+            expected_aud.clone(),
+        )
+        .await?;
+        Ok(Self::with_app_store_server_api_datasource(
+            app_store_server_api_datasource,
+            application_id,
+            expected_aud,
+            google_workload_identity_audience,
+            google_service_account,
+        )
+        .await)
+    }
+
+    pub(crate) async fn new_google_play(
+        application_id: impl Into<String>,
+        expected_aud: impl Into<String>,
+        google_workload_identity_audience: &str,
+        google_service_account: &str,
+    ) -> Self {
+        Self::with_app_store_server_api_datasource(
+            AppStoreServerApiDatasourceImpl::unconfigured(),
+            application_id.into(),
+            expected_aud.into(),
+            google_workload_identity_audience,
+            google_service_account,
+        )
+        .await
+    }
+
+    async fn with_app_store_server_api_datasource(
+        app_store_server_api_datasource: AppStoreServerApiDatasourceImpl,
+        application_id: String,
+        expected_aud: String,
+        google_workload_identity_audience: &str,
+        google_service_account: &str,
+    ) -> Self {
+        Self {
+            app_store_server_api_datasource,
             app_store_server_notification_datasource: AppStoreServerNotificationDatasourceImpl::new(
                 expected_aud.clone(),
             ),
@@ -248,31 +282,6 @@ impl IapRepositoryImpl {
             google_cloud_rtdn_notification_datasource:
                 GoogleCloudRtdnNotificationDatasourceImpl::new(expected_aud),
             application_id,
-        })
-    }
-
-    /// For an app that is on Google Play only: the App Store operations fail
-    /// with `AppStoreNotConfigured`.
-    pub(crate) async fn new_google_play(
-        application_id: impl Into<String>,
-        expected_aud: impl Into<String>,
-        google_workload_identity_audience: &str,
-        google_service_account: &str,
-    ) -> Self {
-        let expected_aud = expected_aud.into();
-        Self {
-            app_store_server_api_datasource: AppStoreServerApiDatasourceImpl::unconfigured(),
-            app_store_server_notification_datasource: AppStoreServerNotificationDatasourceImpl::new(
-                expected_aud.clone(),
-            ),
-            google_play_developer_api_datasource: GooglePlayDeveloperApiDatasourceImpl::new(
-                google_workload_identity_audience,
-                google_service_account,
-            )
-            .await,
-            google_cloud_rtdn_notification_datasource:
-                GoogleCloudRtdnNotificationDatasourceImpl::new(expected_aud),
-            application_id: application_id.into(),
         }
     }
 }

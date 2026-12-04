@@ -148,7 +148,6 @@ impl AppStoreServerApiDatasourceImpl {
         })
     }
 
-    /// A datasource for an app that is not on the App Store.
     pub(crate) fn unconfigured() -> Self {
         Self {
             jwt_token: None,
@@ -267,7 +266,10 @@ mod tests {
 
         let error = datasource.get_transaction_info("tx").await.unwrap_err();
         assert!(format!("{error:?}").contains("AppStoreNotConfigured"));
-        let error = datasource.request_test_notification(true).await.unwrap_err();
+        let error = datasource
+            .request_test_notification(true)
+            .await
+            .unwrap_err();
         assert!(format!("{error:?}").contains("AppStoreNotConfigured"));
     }
 }
