@@ -18,11 +18,11 @@
 - Apple sets `is_sandbox` inside the JWS payload.
 - Google marks a test purchase in the API answer (`purchaseType`,
   `testPurchase`).
-- Test purchases come only from accounts the developer admits (sandbox
-  accounts, TestFlight testers, Google Play license testers) and from App
-  Review, which buys in the sandbox against the production server. That is why
-  they are not rejected here: the caller decides what a purchase with
-  `is_sandbox` grants.
+- `verify_and_get_details` accepts purchases made in a store's test mode
+  instead of rejecting them, because Apple's App Review team buys in test mode
+  against the production backend. It marks them with `is_sandbox` so that the
+  caller can decide what they unlock. Only testers the developer sets up, and
+  App Review, can make them.
 
 ## Prices
 
