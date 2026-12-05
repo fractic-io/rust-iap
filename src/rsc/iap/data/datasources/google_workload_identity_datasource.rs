@@ -1,7 +1,4 @@
-use std::{
-    sync::{Mutex, PoisonError},
-    time::SystemTime,
-};
+use std::time::SystemTime;
 
 use async_trait::async_trait;
 use aws_config::BehaviorVersion;
@@ -13,12 +10,12 @@ use aws_sigv4::{
     http_request::{sign, SignableBody, SignableRequest, SigningSettings},
     sign::v4,
 };
-use chrono::{DateTime, TimeDelta, Utc};
 use fractic_server_error::ServerError;
 use serde::{de::DeserializeOwned, Serialize};
 
 use crate::internal::{
     cfg::{GOOGLE_IAM_CREDENTIALS_URL, GOOGLE_PLAY_DEVELOPER_API_SCOPE, GOOGLE_STS_TOKEN_URL},
+    rsc::iap::data::helpers::{ExpiringToken, TokenCache},
     rsc::iap::data::models::google_workload_identity::{
         aws_signed_request_model::{AwsSignedRequestHeader, AwsSignedRequestModel},
         generate_access_token_model::{
@@ -48,20 +45,19 @@ pub(crate) struct GoogleWorkloadIdentityDatasourceImpl {
     aws_region: Option<String>,
     sts_token_url: String,
     iam_credentials_url: String,
-    cached: Mutex<Option<AccessToken>>,
+    token_cache: TokenCache,
 }
 
 #[async_trait]
 impl GoogleWorkloadIdentityDatasource for GoogleWorkloadIdentityDatasourceImpl {
     async fn access_token(&self) -> Result<String, ServerError> {
-        if let Some(cached) = self.cached() {
-            return Ok(cached.token);
-        }
-        let signed_request = self.signed_caller_identity_request().await?;
-        let federated_token = self.exchange(&signed_request).await?;
-        let access_token = self.impersonate(&federated_token).await?;
-        *self.cached.lock().unwrap_or_else(PoisonError::into_inner) = Some(access_token.clone());
-        Ok(access_token.token)
+        self.token_cache
+            .get_or_renew(|| async {
+                let signed_request = self.signed_caller_identity_request().await?;
+                let federated_token = self.exchange(&signed_request).await?;
+                self.impersonate(&federated_token).await
+            })
+            .await
     }
 }
 
@@ -82,7 +78,7 @@ impl GoogleWorkloadIdentityDatasourceImpl {
             aws_region: aws_config.region().map(|region| region.to_string()),
             sts_token_url: GOOGLE_STS_TOKEN_URL.to_owned(),
             iam_credentials_url: GOOGLE_IAM_CREDENTIALS_URL.to_owned(),
-            cached: Mutex::new(None),
+            token_cache: TokenCache::default(),
         }
     }
 }
@@ -90,26 +86,7 @@ impl GoogleWorkloadIdentityDatasourceImpl {
 // Internal: Token steps.
 // ----------------------------------------------------------------------------
 
-/// A cached token is replaced once less than this is left of its lifetime, so
-/// that a token handed out is still valid when the call that carries it
-/// arrives.
-const MIN_REMAINING_LIFETIME: TimeDelta = TimeDelta::minutes(5);
-
-#[derive(Clone)]
-struct AccessToken {
-    token: String,
-    expire_time: DateTime<Utc>,
-}
-
 impl GoogleWorkloadIdentityDatasourceImpl {
-    fn cached(&self) -> Option<AccessToken> {
-        self.cached
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone()
-            .filter(|cached| cached.expire_time - Utc::now() > MIN_REMAINING_LIFETIME)
-    }
-
     async fn signed_caller_identity_request(&self) -> Result<AwsSignedRequestModel, ServerError> {
         let (Some(provider), Some(region)) = (&self.aws_credentials, &self.aws_region) else {
             return Err(GoogleWorkloadIdentityError::new(
@@ -212,7 +189,7 @@ impl GoogleWorkloadIdentityDatasourceImpl {
     }
 
     /// Has the federated identity act as the service account.
-    async fn impersonate(&self, federated_token: &str) -> Result<AccessToken, ServerError> {
+    async fn impersonate(&self, federated_token: &str) -> Result<ExpiringToken, ServerError> {
         let response: GenerateAccessTokenResponseModel = Self::post(
             "service account impersonation",
             &format!(
@@ -225,7 +202,7 @@ impl GoogleWorkloadIdentityDatasourceImpl {
             },
         )
         .await?;
-        Ok(AccessToken {
+        Ok(ExpiringToken {
             token: response.access_token,
             expire_time: response.expire_time,
         })
@@ -269,6 +246,7 @@ impl GoogleWorkloadIdentityDatasourceImpl {
 mod tests {
     use std::collections::BTreeMap;
 
+    use chrono::{DateTime, TimeDelta, Utc};
     use percent_encoding::percent_decode_str;
     use reqwest::header::CONTENT_LENGTH;
     use serde_json::{json, Value};
@@ -278,6 +256,7 @@ mod tests {
     };
 
     use super::*;
+    use crate::internal::rsc::iap::data::helpers::MIN_REMAINING_LIFETIME;
 
     const AUDIENCE: &str = "//iam.googleapis.com/projects/123456789012/locations/global/workloadIdentityPools/example-pool/providers/example-provider";
     const SERVICE_ACCOUNT: &str = "play@example-project.iam.gserviceaccount.com";
@@ -301,7 +280,7 @@ mod tests {
             aws_region: Some(REGION.to_owned()),
             sts_token_url: format!("{}/v1/token", google.uri()),
             iam_credentials_url: format!("{}/v1", google.uri()),
-            cached: Mutex::new(None),
+            token_cache: TokenCache::default(),
         }
     }
 

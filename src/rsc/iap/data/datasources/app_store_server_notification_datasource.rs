@@ -38,9 +38,7 @@ pub(crate) trait AppStoreServerNotificationDatasource: Send + Sync {
     >;
 }
 
-pub(crate) struct AppStoreServerNotificationDatasourceImpl {
-    expected_aud: String,
-}
+pub(crate) struct AppStoreServerNotificationDatasourceImpl;
 
 #[async_trait]
 impl AppStoreServerNotificationDatasource for AppStoreServerNotificationDatasourceImpl {
@@ -58,7 +56,7 @@ impl AppStoreServerNotificationDatasource for AppStoreServerNotificationDatasour
         let wrapper: ResponseBodyV2Model = serde_json::from_str(body)
             .map_err(|e| AppStoreServerNotificationParseError::with_debug(&e))?;
         let decoded_payload: ResponseBodyV2DecodedPayloadModel =
-            validate_and_parse_apple_jws(&wrapper.signed_payload, &self.expected_aud).await?;
+            validate_and_parse_apple_jws(&wrapper.signed_payload).await?;
         let decoded_transaction_info: Option<JwsTransactionDecodedPayloadModel> =
             match decoded_payload
                 .data
@@ -66,7 +64,7 @@ impl AppStoreServerNotificationDatasource for AppStoreServerNotificationDatasour
                 .and_then(|data| data.signed_transaction_info.as_ref())
             {
                 Some(transaction_info) => {
-                    Some(validate_and_parse_apple_jws(transaction_info, &self.expected_aud).await?)
+                    Some(validate_and_parse_apple_jws(transaction_info).await?)
                 }
                 None => None,
             };
@@ -75,9 +73,7 @@ impl AppStoreServerNotificationDatasource for AppStoreServerNotificationDatasour
             .as_ref()
             .and_then(|data| data.signed_renewal_info.as_ref())
         {
-            Some(renewal_info) => {
-                Some(validate_and_parse_apple_jws(renewal_info, &self.expected_aud).await?)
-            }
+            Some(renewal_info) => Some(validate_and_parse_apple_jws(renewal_info).await?),
             None => None,
         };
         Ok((
@@ -85,11 +81,5 @@ impl AppStoreServerNotificationDatasource for AppStoreServerNotificationDatasour
             decoded_transaction_info,
             decoded_renewal_info,
         ))
-    }
-}
-
-impl AppStoreServerNotificationDatasourceImpl {
-    pub(crate) fn new(expected_aud: String) -> Self {
-        Self { expected_aud }
     }
 }

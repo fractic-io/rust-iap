@@ -2,6 +2,7 @@ use async_trait::async_trait;
 use fractic_server_error::ServerError;
 
 use crate::internal::{
+    cfg::config::{AppStoreConfig, GooglePlayConfig, IapConfig},
     rsc::iap::data::{
         datasources::{
             app_store_server_api_datasource::{
@@ -30,7 +31,7 @@ use crate::internal::{
     rsc::iap::domain::repositories::iap_repository::{
         AppStoreServerApiInvalidResponse, GoogleCloudRtdnNotificationParseError,
         GooglePlayDeveloperApiInvalidResponse, NotActive, NotificationNotConfirmedByStore,
-        PurchaseOfAnotherProduct,
+        PurchaseOfAnotherProduct, StoreNotConfigured,
     },
     rsc::iap::domain::{
         entities::{
@@ -64,11 +65,26 @@ pub(crate) struct IapRepositoryImpl<
     DS3: GooglePlayDeveloperApiDatasource,
     DS4: GoogleCloudRtdnNotificationDatasource,
 {
-    app_store_server_api_datasource: DS1,
-    app_store_server_notification_datasource: DS2,
-    google_play_developer_api_datasource: DS3,
-    google_cloud_rtdn_notification_datasource: DS4,
-    application_id: String,
+    app_store: Option<ConfiguredAppStore<DS1, DS2>>,
+    google_play: Option<ConfiguredGooglePlay<DS3, DS4>>,
+}
+
+struct ConfiguredAppStore<
+    DS1 = AppStoreServerApiDatasourceImpl,
+    DS2 = AppStoreServerNotificationDatasourceImpl,
+> {
+    bundle_id: String,
+    server_api_datasource: DS1,
+    notification_datasource: DS2,
+}
+
+struct ConfiguredGooglePlay<
+    DS3 = GooglePlayDeveloperApiDatasourceImpl,
+    DS4 = GoogleCloudRtdnNotificationDatasourceImpl,
+> {
+    package_name: String,
+    developer_api_datasource: DS3,
+    rtdn_notification_datasource: DS4,
 }
 
 #[async_trait]
@@ -87,25 +103,32 @@ where
     ) -> Result<IapDetails<T::DetailsType>, ServerError> {
         let iap_details = match &purchase_id {
             IapPurchaseId::AppStoreTransactionId(transaction_id) => {
-                let m = self
-                    .app_store_server_api_datasource
+                let app_store = self.app_store("verify_and_get_details")?;
+                let m = app_store
+                    .server_api_datasource
                     .get_transaction_info(transaction_id)
                     .await?;
-                m.ensure_purchase_of(&self.application_id, product_id.sku())?;
+                m.ensure_purchase_of(&app_store.bundle_id, product_id.sku())?;
                 IapDetails::from_apple_transaction::<T>(m, include_price_info)?
             }
             IapPurchaseId::GooglePlayPurchaseToken(token) => {
+                let google_play = self.google_play("verify_and_get_details")?;
                 match T::product_type() {
                     _ProductIdType::Consumable | _ProductIdType::NonConsumable => {
-                        let m = self
-                            .google_play_developer_api_datasource
-                            .get_product_purchase(&self.application_id, product_id.sku(), token)
+                        let m = google_play
+                            .developer_api_datasource
+                            .get_product_purchase(
+                                &google_play.package_name,
+                                product_id.sku(),
+                                token,
+                            )
                             .await?;
                         m.ensure_purchase_of(product_id.sku())?;
                         let p = if include_price_info {
                             Some(
-                                self.google_play_developer_api_datasource
-                                    .get_in_app_product(&self.application_id, product_id.sku())
+                                google_play
+                                    .developer_api_datasource
+                                    .get_in_app_product(&google_play.package_name, product_id.sku())
                                     .await?,
                             )
                         } else {
@@ -114,9 +137,9 @@ where
                         IapDetails::from_google_product_purchase::<T>(purchase_id, m, p)?
                     }
                     _ProductIdType::Subscription => {
-                        let m = self
-                            .google_play_developer_api_datasource
-                            .get_subscription_purchase_v2(&self.application_id, token)
+                        let m = google_play
+                            .developer_api_datasource
+                            .get_subscription_purchase_v2(&google_play.package_name, token)
                             .await?
                             .narrowed_to(product_id.sku())?;
                         // Price info not available for subscriptions.
@@ -144,8 +167,10 @@ where
     ) -> Result<(), ServerError> {
         match purchase_id {
             IapPurchaseId::GooglePlayPurchaseToken(token) => {
-                self.google_play_developer_api_datasource
-                    .consume_product_purchase(&self.application_id, product_id.sku(), &token)
+                let google_play = self.google_play("consume")?;
+                google_play
+                    .developer_api_datasource
+                    .consume_product_purchase(&google_play.package_name, product_id.sku(), &token)
                     .await
             }
             _ => Ok(()),
@@ -156,8 +181,9 @@ where
         &self,
         body: &str,
     ) -> Result<IapUpdateNotification, ServerError> {
-        let (notification, transaction_info, _subscription_renewal_info) = self
-            .app_store_server_notification_datasource
+        let app_store = self.app_store("parse_apple_notification")?;
+        let (notification, transaction_info, _subscription_renewal_info) = app_store
+            .notification_datasource
             .parse_notification(body)
             .await?;
         Ok(IapUpdateNotification {
@@ -166,7 +192,7 @@ where
             details: NotificationDetails::from_apple_notification(
                 notification,
                 transaction_info,
-                &self.app_store_server_api_datasource,
+                &app_store.server_api_datasource,
             )
             .await?,
         })
@@ -177,8 +203,9 @@ where
         authorization_header: &str,
         body: &str,
     ) -> Result<IapUpdateNotification, ServerError> {
-        let (wrapper, notification) = self
-            .google_cloud_rtdn_notification_datasource
+        let google_play = self.google_play("parse_google_notification")?;
+        let (wrapper, notification) = google_play
+            .rtdn_notification_datasource
             .parse_notification(authorization_header, body)
             .await?;
         let application_id = notification.package_name.clone();
@@ -188,7 +215,7 @@ where
             NotificationDetails::from_google_subscription_notification(
                 subscription_notification,
                 application_id,
-                &self.google_play_developer_api_datasource,
+                &google_play.developer_api_datasource,
             )
             .await?
         } else if let Some(voided_purchase_notification) = notification.voided_purchase_notification
@@ -196,7 +223,7 @@ where
             NotificationDetails::from_google_voided_purchase_notification(
                 voided_purchase_notification,
                 application_id,
-                &self.google_play_developer_api_datasource,
+                &google_play.developer_api_datasource,
             )
             .await?
         } else if notification.one_time_product_notification.is_some() {
@@ -214,45 +241,73 @@ where
     }
 
     async fn request_apple_test_notification(&self, sandbox: bool) -> Result<String, ServerError> {
-        self.app_store_server_api_datasource
+        self.app_store("request_apple_test_notification")?
+            .server_api_datasource
             .request_test_notification(sandbox)
             .await
     }
 }
 
+impl<DS1, DS2, DS3, DS4> IapRepositoryImpl<DS1, DS2, DS3, DS4>
+where
+    DS1: AppStoreServerApiDatasource,
+    DS2: AppStoreServerNotificationDatasource,
+    DS3: GooglePlayDeveloperApiDatasource,
+    DS4: GoogleCloudRtdnNotificationDatasource,
+{
+    fn app_store(&self, operation: &str) -> Result<&ConfiguredAppStore<DS1, DS2>, ServerError> {
+        self.app_store
+            .as_ref()
+            .ok_or_else(|| StoreNotConfigured::new("the App Store", operation))
+    }
+
+    fn google_play(&self, operation: &str) -> Result<&ConfiguredGooglePlay<DS3, DS4>, ServerError> {
+        self.google_play
+            .as_ref()
+            .ok_or_else(|| StoreNotConfigured::new("Google Play", operation))
+    }
+}
+
 impl IapRepositoryImpl {
-    pub(crate) async fn new(
-        application_id: impl Into<String>,
-        expected_aud: impl Into<String>,
-        apple_api_key: &str,
-        apple_key_id: &str,
-        apple_issuer_id: &str,
-        google_workload_identity_audience: &str,
-        google_service_account: &str,
-    ) -> Result<Self, ServerError> {
-        let application_id = application_id.into();
-        let expected_aud = expected_aud.into();
+    pub(crate) async fn new(config: IapConfig) -> Result<Self, ServerError> {
         Ok(Self {
-            app_store_server_api_datasource: AppStoreServerApiDatasourceImpl::new(
-                apple_api_key,
-                apple_key_id,
-                apple_issuer_id,
-                &application_id,
-                expected_aud.clone(),
-            )
-            .await?,
-            app_store_server_notification_datasource: AppStoreServerNotificationDatasourceImpl::new(
-                expected_aud.clone(),
-            ),
-            google_play_developer_api_datasource: GooglePlayDeveloperApiDatasourceImpl::new(
-                google_workload_identity_audience,
-                google_service_account,
+            app_store: config.app_store.map(ConfiguredAppStore::new).transpose()?,
+            google_play: match config.google_play {
+                Some(c) => Some(ConfiguredGooglePlay::new(c).await),
+                None => None,
+            },
+        })
+    }
+}
+
+impl ConfiguredAppStore {
+    fn new(config: AppStoreConfig) -> Result<Self, ServerError> {
+        Ok(Self {
+            server_api_datasource: AppStoreServerApiDatasourceImpl::new(
+                &config.api_key,
+                &config.key_id,
+                &config.issuer_id,
+                &config.bundle_id,
+            )?,
+            notification_datasource: AppStoreServerNotificationDatasourceImpl,
+            bundle_id: config.bundle_id,
+        })
+    }
+}
+
+impl ConfiguredGooglePlay {
+    async fn new(config: GooglePlayConfig) -> Self {
+        Self {
+            developer_api_datasource: GooglePlayDeveloperApiDatasourceImpl::new(
+                &config.workload_identity_audience,
+                &config.service_account,
             )
             .await,
-            google_cloud_rtdn_notification_datasource:
-                GoogleCloudRtdnNotificationDatasourceImpl::new(expected_aud),
-            application_id,
-        })
+            rtdn_notification_datasource: GoogleCloudRtdnNotificationDatasourceImpl::new(
+                config.rtdn_audience,
+            ),
+            package_name: config.package_name,
+        }
     }
 }
 
@@ -1233,20 +1288,51 @@ mod tests {
         }
     }
 
+    type FakeRepository = IapRepositoryImpl<AppStore, AppleNotification, Play, GoogleNotification>;
+
+    fn app_store(
+        store: AppStore,
+        notification: AppleNotification,
+    ) -> Option<ConfiguredAppStore<AppStore, AppleNotification>> {
+        Some(ConfiguredAppStore {
+            bundle_id: "app".to_owned(),
+            server_api_datasource: store,
+            notification_datasource: notification,
+        })
+    }
+
+    fn google_play(
+        store: Play,
+        notification: Value,
+    ) -> Option<ConfiguredGooglePlay<Play, GoogleNotification>> {
+        Some(ConfiguredGooglePlay {
+            package_name: "app".to_owned(),
+            developer_api_datasource: store,
+            rtdn_notification_datasource: GoogleNotification(notification),
+        })
+    }
+
+    fn apple_test_notification() -> AppleNotification {
+        AppleNotification {
+            notification_type: "TEST",
+            transaction: json!({}),
+        }
+    }
+
     async fn apple(
         notification_type: &'static str,
         reported: Value,
         store: AppStore,
     ) -> Result<NotificationDetails, ServerError> {
-        IapRepositoryImpl {
-            app_store_server_api_datasource: store,
-            app_store_server_notification_datasource: AppleNotification {
-                notification_type,
-                transaction: reported,
-            },
-            google_play_developer_api_datasource: Play::default(),
-            google_cloud_rtdn_notification_datasource: GoogleNotification(json!({})),
-            application_id: "app".to_owned(),
+        FakeRepository {
+            app_store: app_store(
+                store,
+                AppleNotification {
+                    notification_type,
+                    transaction: reported,
+                },
+            ),
+            google_play: google_play(Play::default(), json!({})),
         }
         .parse_apple_notification("")
         .await
@@ -1254,15 +1340,9 @@ mod tests {
     }
 
     async fn google(notification: Value, store: Play) -> Result<NotificationDetails, ServerError> {
-        IapRepositoryImpl {
-            app_store_server_api_datasource: AppStore::default(),
-            app_store_server_notification_datasource: AppleNotification {
-                notification_type: "TEST",
-                transaction: json!({}),
-            },
-            google_play_developer_api_datasource: store,
-            google_cloud_rtdn_notification_datasource: GoogleNotification(notification),
-            application_id: "app".to_owned(),
+        FakeRepository {
+            app_store: app_store(AppStore::default(), apple_test_notification()),
+            google_play: google_play(store, notification),
         }
         .parse_google_notification("", "")
         .await
@@ -1272,18 +1352,12 @@ mod tests {
     async fn verify<T: TypedProductId>(
         product_id: T,
         purchase_id: IapPurchaseId,
-        app_store: AppStore,
+        store: AppStore,
         play: Play,
     ) -> Result<IapDetails<T::DetailsType>, ServerError> {
-        IapRepositoryImpl {
-            app_store_server_api_datasource: app_store,
-            app_store_server_notification_datasource: AppleNotification {
-                notification_type: "TEST",
-                transaction: json!({}),
-            },
-            google_play_developer_api_datasource: play,
-            google_cloud_rtdn_notification_datasource: GoogleNotification(json!({})),
-            application_id: "app".to_owned(),
+        FakeRepository {
+            app_store: app_store(store, apple_test_notification()),
+            google_play: google_play(play, json!({})),
         }
         .verify_and_get_details(product_id, purchase_id, false)
         .await
@@ -1738,5 +1812,89 @@ mod tests {
             .await;
             assert_eq!(result.is_ok(), accepted, "{state} {offer}");
         }
+    }
+
+    // Stores left out.
+    // ------------------------------------------------------------------------
+
+    fn assert_not_configured<T: std::fmt::Debug>(result: Result<T, ServerError>, operation: &str) {
+        let error = result.unwrap_err();
+        assert!(
+            error.to_string().contains(&format!("'{operation}' needs")),
+            "unexpected error: {error}"
+        );
+    }
+
+    #[tokio::test]
+    async fn app_store_calls_fail_without_the_app_store() {
+        let repository = FakeRepository {
+            app_store: None,
+            google_play: google_play(play_product_v1("product"), json!({})),
+        };
+        assert_not_configured(
+            repository
+                .verify_and_get_details(
+                    IapNonConsumableId("product".to_owned()),
+                    apple_purchase(),
+                    false,
+                )
+                .await,
+            "verify_and_get_details",
+        );
+        assert_not_configured(
+            repository.parse_apple_notification("").await,
+            "parse_apple_notification",
+        );
+        assert_not_configured(
+            repository.request_apple_test_notification(true).await,
+            "request_apple_test_notification",
+        );
+        assert!(repository
+            .verify_and_get_details(
+                IapNonConsumableId("product".to_owned()),
+                play_purchase(),
+                false
+            )
+            .await
+            .is_ok());
+    }
+
+    #[tokio::test]
+    async fn google_play_calls_fail_without_google_play() {
+        let repository = FakeRepository {
+            app_store: app_store(
+                app_store_has(transaction("Non-Consumable", "1", json!({}))),
+                apple_test_notification(),
+            ),
+            google_play: None,
+        };
+        assert_not_configured(
+            repository
+                .verify_and_get_details(
+                    IapNonConsumableId("product".to_owned()),
+                    play_purchase(),
+                    false,
+                )
+                .await,
+            "verify_and_get_details",
+        );
+        assert_not_configured(
+            repository
+                .consume(IapConsumableId("product".to_owned()), play_purchase())
+                .await,
+            "consume",
+        );
+        assert_not_configured(
+            repository.parse_google_notification("", "").await,
+            "parse_google_notification",
+        );
+        assert!(repository
+            .verify_and_get_details(
+                IapNonConsumableId("product".to_owned()),
+                apple_purchase(),
+                false
+            )
+            .await
+            .is_ok());
     }
 }

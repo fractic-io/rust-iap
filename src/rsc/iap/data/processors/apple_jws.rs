@@ -31,12 +31,11 @@ static APPLE_TRUST_STORE: Lazy<Result<X509Store, ErrorStack>> = Lazy::new(|| {
 /// type T from JSON.
 pub(crate) async fn validate_and_parse_apple_jws<T: DeserializeOwned>(
     jws: &str,
-    expected_aud: &str,
 ) -> Result<T, ServerError> {
     let trust_store = APPLE_TRUST_STORE
         .as_ref()
         .map_err(|e| CriticalError::with_debug("failed to build Apple trust store", e))?;
-    validate_and_parse_jws(jws, expected_aud, trust_store)
+    validate_and_parse_jws(jws, trust_store)
 }
 
 // Internal: Certificate chain.
@@ -54,7 +53,6 @@ fn trust_store(root_der: &[u8]) -> Result<X509Store, ErrorStack> {
 /// T from JSON.
 fn validate_and_parse_jws<T: DeserializeOwned>(
     jws: &str,
-    expected_aud: &str,
     trust_store: &X509Store,
 ) -> Result<T, ServerError> {
     // Parse x5c cert chain from JWS header.
@@ -118,8 +116,10 @@ fn validate_and_parse_jws<T: DeserializeOwned>(
     let decoding_key = jsonwebtoken::DecodingKey::from_ec_pem(&public_key_pem)
         .map_err(|e| InvalidAppleSignature::with_debug("failed to create decoding key", &e))?;
     let mut validation = jsonwebtoken::Validation::new(jsonwebtoken::Algorithm::ES256);
+    // The payload is the store's record, not a token: it has no `exp` or
+    // `aud` claim.
     validation.required_spec_claims = Default::default();
-    validation.set_audience(&[expected_aud]);
+    validation.validate_aud = false;
     let payload = jsonwebtoken::decode::<serde_json::Value>(jws, &decoding_key, &validation)
         .map_err(|e| InvalidAppleSignature::with_debug("failed to verify JWS signature", &e))?;
 
@@ -276,7 +276,7 @@ mod tests {
     }
 
     fn validate(jws: &str, root: &X509) -> Result<Value, ServerError> {
-        validate_and_parse_jws(jws, "aud", &trust_store(&root.to_der().unwrap()).unwrap())
+        validate_and_parse_jws(jws, &trust_store(&root.to_der().unwrap()).unwrap())
     }
 
     #[test]
@@ -295,7 +295,7 @@ mod tests {
     fn accepts_a_payload_signed_by_apple() {
         let jws = std::fs::read_to_string(std::env::var("APPLE_SIGNED_PAYLOAD").unwrap()).unwrap();
         let store = APPLE_TRUST_STORE.as_ref().unwrap();
-        let payload: Value = validate_and_parse_jws(jws.trim(), "aud", store).unwrap();
+        let payload: Value = validate_and_parse_jws(jws.trim(), store).unwrap();
         assert!(payload.get("notificationType").is_some());
     }
 
@@ -318,7 +318,7 @@ mod tests {
         // Valid under its own root, so only the trust decision rejects it.
         assert!(validate(&s.jws, &s.root).is_ok());
         let store = APPLE_TRUST_STORE.as_ref().unwrap();
-        assert!(validate_and_parse_jws::<Value>(&s.jws, "aud", store).is_err());
+        assert!(validate_and_parse_jws::<Value>(&s.jws, store).is_err());
         let roots = store.all_certificates();
         assert_eq!(roots.len(), 1);
         assert_eq!(roots[0].public_key().unwrap().id(), openssl::pkey::Id::EC);

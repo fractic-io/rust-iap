@@ -1,10 +1,13 @@
 use async_trait::async_trait;
+use chrono::{TimeDelta, Utc};
 use fractic_server_error::ServerError;
+use jsonwebtoken::{Algorithm, EncodingKey, Header};
 use reqwest::{header::AUTHORIZATION, Method};
-use serde::{de::DeserializeOwned, Deserialize, Serialize};
+use serde::{de::DeserializeOwned, Serialize};
 
 use crate::internal::{
     rsc::iap::data::{
+        helpers::{ExpiringToken, TokenCache},
         models::{
             app_store_server_api::{
                 jws_transaction_decoded_payload_model::JwsTransactionDecodedPayloadModel,
@@ -20,6 +23,9 @@ use crate::internal::{
         AppStoreServerApiError, AppStoreServerApiKeyInvalid,
     },
 };
+
+// Public interface.
+// ----------------------------------------------------------------------------
 
 #[async_trait]
 pub(crate) trait AppStoreServerApiDatasource: Send + Sync {
@@ -53,8 +59,11 @@ pub(crate) trait AppStoreServerApiDatasource: Send + Sync {
 }
 
 pub(crate) struct AppStoreServerApiDatasourceImpl {
-    jwt_token: String,
-    expected_aud: String,
+    api_key: EncodingKey,
+    key_id: String,
+    issuer_id: String,
+    bundle_id: String,
+    token_cache: TokenCache,
 }
 
 #[async_trait]
@@ -77,11 +86,7 @@ impl AppStoreServerApiDatasource for AppStoreServerApiDatasourceImpl {
                 Method::GET,
             )
             .await?;
-        validate_and_parse_apple_jws(
-            &response_wrapper.signed_transaction_info,
-            &self.expected_aud,
-        )
-        .await
+        validate_and_parse_apple_jws(&response_wrapper.signed_transaction_info).await
     }
 
     async fn get_subscription_status(
@@ -115,8 +120,7 @@ impl AppStoreServerApiDatasource for AppStoreServerApiDatasourceImpl {
             })?;
         Ok((
             subscription.status,
-            validate_and_parse_apple_jws(&subscription.signed_transaction_info, &self.expected_aud)
-                .await?,
+            validate_and_parse_apple_jws(&subscription.signed_transaction_info).await?,
         ))
     }
 
@@ -133,56 +137,74 @@ impl AppStoreServerApiDatasource for AppStoreServerApiDatasourceImpl {
 }
 
 impl AppStoreServerApiDatasourceImpl {
-    pub(crate) async fn new(
+    /// Signs the first token, and so fails with `AppStoreServerApiKeyInvalid`
+    /// when `api_key` is not an EC private key in PEM.
+    pub(crate) fn new(
         api_key: &str,
         key_id: &str,
         issuer_id: &str,
         bundle_id: &str,
-        expected_aud: String,
     ) -> Result<Self, ServerError> {
-        Ok(Self {
-            jwt_token: Self::build_jwt_token(api_key, key_id, issuer_id, bundle_id).await?,
-            expected_aud,
+        let mut datasource = Self {
+            api_key: EncodingKey::from_ec_pem(api_key.as_bytes())
+                .map_err(|e| AppStoreServerApiKeyInvalid::with_debug("invalid key format", &e))?,
+            key_id: key_id.to_owned(),
+            issuer_id: issuer_id.to_owned(),
+            bundle_id: bundle_id.to_owned(),
+            token_cache: TokenCache::default(),
+        };
+        datasource.token_cache = TokenCache::holding(datasource.sign_api_token()?);
+        Ok(datasource)
+    }
+}
+
+// Internal: API token.
+// ----------------------------------------------------------------------------
+
+/// Apple refuses a token that expires more than an hour after it was issued.
+const TOKEN_LIFETIME: TimeDelta = TimeDelta::minutes(10);
+
+impl AppStoreServerApiDatasourceImpl {
+    async fn api_token(&self) -> Result<String, ServerError> {
+        self.token_cache
+            .get_or_renew(|| async { self.sign_api_token() })
+            .await
+    }
+
+    /// https://developer.apple.com/documentation/appstoreserverapi/generating-json-web-tokens-for-api-requests
+    fn sign_api_token(&self) -> Result<ExpiringToken, ServerError> {
+        #[derive(Serialize)]
+        struct Claims<'a> {
+            iss: &'a str,
+            iat: i64,
+            exp: i64,
+            aud: &'a str,
+            bid: &'a str,
+        }
+        let mut header = Header::new(Algorithm::ES256);
+        header.kid = Some(self.key_id.clone());
+        let issued = Utc::now();
+        let expire_time = issued + TOKEN_LIFETIME;
+        let claims = Claims {
+            iss: &self.issuer_id,
+            iat: issued.timestamp(),
+            exp: expire_time.timestamp(),
+            aud: "appstoreconnect-v1",
+            bid: &self.bundle_id,
+        };
+        Ok(ExpiringToken {
+            token: jsonwebtoken::encode(&header, &claims, &self.api_key).map_err(|e| {
+                AppStoreServerApiKeyInvalid::with_debug("failed to sign the API token", &e)
+            })?,
+            expire_time,
         })
     }
+}
 
-    async fn build_jwt_token(
-        api_key: &str,
-        key_id: &str,
-        issuer_id: &str,
-        bundle_id: &str,
-    ) -> Result<String, ServerError> {
-        // Build header.
-        let mut header = jsonwebtoken::Header::new(jsonwebtoken::Algorithm::ES256);
-        header.kid = Some(key_id.to_owned());
+// Internal: Callouts.
+// ----------------------------------------------------------------------------
 
-        // Build claims.
-        #[derive(Debug, Serialize, Deserialize)]
-        struct Claims {
-            iss: String,
-            iat: usize,
-            exp: usize,
-            aud: String,
-            bid: String,
-        }
-        let claims = Claims {
-            iss: issuer_id.to_owned(),
-            iat: chrono::Utc::now().timestamp() as usize,
-            exp: (chrono::Utc::now() + chrono::Duration::minutes(10)).timestamp() as usize,
-            aud: "appstoreconnect-v1".to_owned(),
-            bid: bundle_id.to_owned(),
-        };
-
-        // Build token.
-        jsonwebtoken::encode(
-            &header,
-            &claims,
-            &jsonwebtoken::EncodingKey::from_ec_pem(api_key.as_ref())
-                .map_err(|e| AppStoreServerApiKeyInvalid::with_debug("invalid key format", &e))?,
-        )
-        .map_err(|e| AppStoreServerApiKeyInvalid::with_debug("failed to build JWT token", &e))
-    }
-
+impl AppStoreServerApiDatasourceImpl {
     async fn callout_with_sandbox_fallback<T: DeserializeOwned>(
         &self,
         production_url: &str,
@@ -215,7 +237,7 @@ impl AppStoreServerApiDatasourceImpl {
         let client = reqwest::Client::new();
         let builder = client.request(method, url);
         let response = builder
-            .header(AUTHORIZATION, format!("Bearer {}", self.jwt_token))
+            .header(AUTHORIZATION, format!("Bearer {}", self.api_token().await?))
             .send()
             .await
             .map_err(|e| {
@@ -237,5 +259,90 @@ impl AppStoreServerApiDatasourceImpl {
                 &e,
             )
         })
+    }
+}
+
+// Tests.
+// ----------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use jsonwebtoken::{DecodingKey, Validation};
+    use openssl::{
+        ec::{EcGroup, EcKey},
+        nid::Nid,
+        pkey::{PKey, Private},
+    };
+    use serde_json::Value;
+
+    use super::*;
+    use crate::internal::rsc::iap::data::helpers::MIN_REMAINING_LIFETIME;
+
+    fn api_key() -> PKey<Private> {
+        let group = EcGroup::from_curve_name(Nid::X9_62_PRIME256V1).unwrap();
+        PKey::from_ec_key(EcKey::generate(&group).unwrap()).unwrap()
+    }
+
+    fn datasource(api_key: &PKey<Private>) -> AppStoreServerApiDatasourceImpl {
+        let pem = String::from_utf8(api_key.private_key_to_pem_pkcs8().unwrap()).unwrap();
+        AppStoreServerApiDatasourceImpl::new(&pem, "KEY123", "issuer", "com.example.app").unwrap()
+    }
+
+    /// The claims of `token`, after checking its signature by `api_key`.
+    fn claims(token: &str, api_key: &PKey<Private>) -> Value {
+        let decoding_key = DecodingKey::from_ec_pem(&api_key.public_key_to_pem().unwrap()).unwrap();
+        let mut validation = Validation::new(Algorithm::ES256);
+        validation.set_audience(&["appstoreconnect-v1"]);
+        jsonwebtoken::decode::<Value>(token, &decoding_key, &validation)
+            .unwrap()
+            .claims
+    }
+
+    #[test]
+    fn refuses_a_key_that_is_not_an_ec_private_key() {
+        assert!(
+            AppStoreServerApiDatasourceImpl::new("not a key", "KEY123", "issuer", "app").is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn signs_a_token_for_the_app() {
+        let api_key = api_key();
+        let token = datasource(&api_key).api_token().await.unwrap();
+
+        let claims = claims(&token, &api_key);
+        assert_eq!(claims["iss"], "issuer");
+        assert_eq!(claims["bid"], "com.example.app");
+        let header = jsonwebtoken::decode_header(&token).unwrap();
+        assert_eq!(header.kid.as_deref(), Some("KEY123"));
+    }
+
+    #[tokio::test]
+    async fn reuses_a_token_until_shortly_before_it_expires() {
+        let datasource = AppStoreServerApiDatasourceImpl {
+            token_cache: TokenCache::holding(ExpiringToken {
+                token: "cached".to_owned(),
+                expire_time: Utc::now() + MIN_REMAINING_LIFETIME + TimeDelta::seconds(30),
+            }),
+            ..datasource(&api_key())
+        };
+        assert_eq!(datasource.api_token().await.unwrap(), "cached");
+    }
+
+    #[tokio::test]
+    async fn renews_a_token_that_is_about_to_expire() {
+        let api_key = api_key();
+        let datasource = AppStoreServerApiDatasourceImpl {
+            token_cache: TokenCache::holding(ExpiringToken {
+                token: "about to expire".to_owned(),
+                expire_time: Utc::now() + MIN_REMAINING_LIFETIME - TimeDelta::seconds(30),
+            }),
+            ..datasource(&api_key)
+        };
+
+        let token = datasource.api_token().await.unwrap();
+        assert_ne!(token, "about to expire");
+        let expires_in = claims(&token, &api_key)["exp"].as_i64().unwrap() - Utc::now().timestamp();
+        assert!(expires_in > MIN_REMAINING_LIFETIME.num_seconds());
     }
 }
