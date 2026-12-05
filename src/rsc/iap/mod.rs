@@ -1,5 +1,7 @@
 mod data {
     pub mod datasources;
+    #[path = "+.rs"]
+    mod helpers;
     pub mod models;
     pub mod processors;
     pub mod repositories_impl;

@@ -28,6 +28,11 @@ define_sensitive_error!(
     "The purchase is not of the requested product: {details}.",
     { details: &str }
 );
+define_internal_error!(
+    StoreNotConfigured,
+    "'{operation}' needs {store}, which is not configured.",
+    { store: &str, operation: &str }
+);
 
 // Google workload identity federation.
 define_internal_error!(

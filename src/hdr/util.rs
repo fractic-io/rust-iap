@@ -1,7 +1,7 @@
 use fractic_server_error::ServerError;
 
 use crate::internal::{
-    cfg::IapCtxView,
+    cfg::config::IapConfig,
     rsc::iap::{
         entities::{
             iap_details::IapDetails, iap_product_id::IapConsumableId,
@@ -15,12 +15,21 @@ use crate::internal::{
 // ----------------------------------------------------------------------------
 
 /// Verifies purchases and server notifications from the App Store and Google
-/// Play.
+/// Play. A call that needs a store the util was built without fails with
+/// `StoreNotConfigured`.
 pub struct IapUtil {
     iap_repository: DefaultIapRepository,
 }
 
 impl IapUtil {
+    /// Fails with `AppStoreServerApiKeyInvalid` when the App Store API key is
+    /// not an EC private key in PEM.
+    pub async fn new(config: IapConfig) -> Result<Self, ServerError> {
+        Ok(Self {
+            iap_repository: DefaultIapRepository::new(config).await?,
+        })
+    }
+
     /// Verify the authenticity of a purchase, and return the purchase details retrieved
     /// from the respective platform's API, abstracted into a platform-generic struct.
     ///
@@ -111,49 +120,5 @@ impl IapUtil {
         self.iap_repository
             .request_apple_test_notification(sandbox)
             .await
-    }
-}
-
-impl IapUtil {
-    /// Builds the util from the Apple credentials and Google service account
-    /// in `ctx`.
-    pub async fn from_context(
-        ctx: &dyn IapCtxView,
-        application_id: impl Into<String>,
-        aud_claim: impl Into<String>,
-    ) -> Result<Self, ServerError> {
-        Self::from_values(
-            application_id,
-            aud_claim,
-            ctx.apple_api_key(),
-            ctx.apple_key_id(),
-            ctx.apple_issuer_id(),
-            ctx.google_workload_identity_audience(),
-            ctx.google_service_account(),
-        )
-        .await
-    }
-
-    pub async fn from_values(
-        application_id: impl Into<String>,
-        expected_aud: impl Into<String>,
-        apple_api_key: &str,
-        apple_key_id: &str,
-        apple_issuer_id: &str,
-        google_workload_identity_audience: &str,
-        google_service_account: &str,
-    ) -> Result<Self, ServerError> {
-        Ok(Self {
-            iap_repository: DefaultIapRepository::new(
-                application_id,
-                expected_aud,
-                apple_api_key,
-                apple_key_id,
-                apple_issuer_id,
-                google_workload_identity_audience,
-                google_service_account,
-            )
-            .await?,
-        })
     }
 }

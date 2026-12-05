@@ -9,19 +9,39 @@ The crate is transport-agnostic and does not persist anything – bring your own
 
 ---
 
-## Option 1:
+## Configuration
 
-Use [fractic-context](https://github.com/fractic-io/rust-context) to load credentials once at startup and share them application-wide.
+`IapUtil` is built from the settings of each store the app sells on. A store
+left out is `None`, and a call that needs it fails with `StoreNotConfigured`.
+
+```rust
+use fractic_iap::{util::IapUtil, AppStoreConfig, GooglePlayConfig, IapConfig};
+
+let iap = IapUtil::new(IapConfig {
+    app_store: Some(AppStoreConfig {
+        bundle_id: "com.example.app".into(),
+        api_key: "<App Store Server API key, PEM>".into(),
+        key_id: "<key id>".into(),
+        issuer_id: "<issuer id>".into(),
+    }),
+    google_play: Some(GooglePlayConfig {
+        package_name: "com.example.app".into(),
+        workload_identity_audience: "<see Google credentials below>".into(),
+        service_account: "<service account email>".into(),
+        rtdn_audience: "<audience of the Pub/Sub push subscription>".into(),
+    }),
+})
+.await?;
+```
+
+With [fractic-context](https://github.com/fractic-io/rust-context), each store
+has a view whose values its config is built from, so that an app's context
+declares only the stores it sells on:
 
 ```rust
 use fractic_context::define_ctx;
-use fractic_iap::{util::IapUtil, IapCtxView};
-use fractic_server_error::ServerError;
+use fractic_iap::{util::IapUtil, AppStoreConfig, GooglePlayConfig, IapConfig};
 
-// ▶ 1. Declare the application-level context.
-//    Secrets are fetched from AWS Secrets Manager secret `SECRETS_ID`
-//    located in region `SECRETS_REGION` (env vars).
-//    The secret JSON must contain the keys shown below.
 define_ctx! {
     name: Ctx,
     env {
@@ -32,62 +52,40 @@ define_ctx! {
     secrets_fetch_id: SECRETS_ID,
     secrets {
         APPLE_API_KEY: String,
-        APPLE_KEY_ID:  String,
+        APPLE_KEY_ID: String,
         APPLE_ISSUER_ID: String,
     },
     deps {},
-    // Expose only what fractic-iap needs.
-    views { IapCtxView }
+    views {
+        fractic_iap::AppStoreCtxView,
+        fractic_iap::GooglePlayCtxView,
+    }
 }
 
-async fn run() -> Result<(), ServerError> {
-    // ▶ 2. Initialise context once.
-    let ctx = Ctx::init().await?;
-
-    // ▶ 3. Construct the utility.
-    let iap = IapUtil::from_context(
+let ctx = Ctx::init().await?;
+let iap = IapUtil::new(IapConfig {
+    app_store: Some(AppStoreConfig::from_ctx(&*ctx, "com.example.app")),
+    google_play: Some(GooglePlayConfig::from_ctx(
         &*ctx,
-        "com.example.app",        // application / bundle id
-        "expected_aud_claim",    // JWT `aud` claim to require
-    ).await?;
-
-    // Verify a purchase originating from Apple.
-    use fractic_iap::domain::{
-        entities::{iap_product_id::IapNonConsumableId, iap_purchase_id::IapPurchaseId},
-        entities::iap_details::{IapDetails, NonConsumableDetails},
-    };
-
-    let details: IapDetails<NonConsumableDetails> = iap
-        .verify_and_get_details(
-            IapNonConsumableId("product_sku".into()),
-            IapPurchaseId::AppStoreTransactionId("tx_id".into()),
-            /* include_price */ true,
-        )
-        .await?;
-
-    // … handle `details` / notifications etc.
-    Ok(())
-}
+        "com.example.app",
+        "<audience of the Pub/Sub push subscription>",
+    )),
+})
+.await?;
 ```
 
----
-
-## Option 2:
-
-If you prefer to inject secrets manually:
+## Use
 
 ```rust
-use fractic_iap::util::IapUtil;
+use fractic_iap::entities::{IapDetails, IapNonConsumableId, IapPurchaseId, NonConsumableDetails};
 
-let iap = IapUtil::from_values(
-    "com.example.app",           // application / bundle id
-    "expected_aud_claim",        // JWT `aud` claim to require
-    "<apple_api_key>",
-    "<apple_key_id>",
-    "<apple_issuer_id>",
-    "<google_workload_identity_audience>",
-    "<google_service_account>",
-).await?;
+let details: IapDetails<NonConsumableDetails> = iap
+    .verify_and_get_details(
+        IapNonConsumableId("product_sku".into()),
+        IapPurchaseId::AppStoreTransactionId("tx_id".into()),
+        /* include_price_info */ true,
+    )
+    .await?;
 ```
 
 ---
