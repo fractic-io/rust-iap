@@ -4,7 +4,7 @@ use async_trait::async_trait;
 use fractic_server_error::ServerError;
 use reqwest::{
     header::{AUTHORIZATION, CONTENT_LENGTH},
-    Method,
+    Method, StatusCode,
 };
 use serde::de::DeserializeOwned;
 
@@ -17,7 +17,9 @@ use crate::internal::{
         product_purchase_v2_model::ProductPurchaseV2Model,
         subscription_purchase_v2_model::SubscriptionPurchaseV2Model,
     },
-    rsc::iap::domain::repositories::iap_repository::GooglePlayDeveloperApiError,
+    rsc::iap::domain::repositories::iap_repository::{
+        GooglePlayDeveloperApiError, PurchaseNotFound,
+    },
 };
 
 #[async_trait]
@@ -33,6 +35,9 @@ pub(crate) trait GooglePlayDeveloperApiDatasource: Send + Sync {
     /// token:
     ///   The token provided to the user's device when the inapp product was
     ///   purchased.
+    ///
+    /// This and the other two purchase reads fail with `PurchaseNotFound`
+    /// when Google Play has no such purchase, or no longer has it.
     async fn get_product_purchase(
         &self,
         package_name: &str,
@@ -122,8 +127,7 @@ where
         token: &str,
     ) -> Result<ProductPurchaseModel, ServerError> {
         let url = format!("https://androidpublisher.googleapis.com/androidpublisher/v3/applications/{package_name}/purchases/products/{product_id}/tokens/{token}");
-        self.callout(&url, "purchases.products.get", Method::GET)
-            .await
+        self.purchase_callout(&url, "purchases.products.get").await
     }
 
     async fn get_product_purchase_v2(
@@ -132,12 +136,8 @@ where
         token: &str,
     ) -> Result<ProductPurchaseV2Model, ServerError> {
         let url = format!("https://androidpublisher.googleapis.com/androidpublisher/v3/applications/{package_name}/purchases/productsv2/tokens/{token}");
-        self.callout(
-            &url,
-            "purchases.productsv2.getproductpurchasev2",
-            Method::GET,
-        )
-        .await
+        self.purchase_callout(&url, "purchases.productsv2.getproductpurchasev2")
+            .await
     }
 
     async fn get_subscription_purchase_v2(
@@ -146,7 +146,7 @@ where
         token: &str,
     ) -> Result<SubscriptionPurchaseV2Model, ServerError> {
         let url = format!("https://androidpublisher.googleapis.com/androidpublisher/v3/applications/{package_name}/purchases/subscriptionsv2/tokens/{token}");
-        self.callout(&url, "purchases.subscriptionsv2.get", Method::GET)
+        self.purchase_callout(&url, "purchases.subscriptionsv2.get")
             .await
     }
 
@@ -156,7 +156,9 @@ where
         sku: &str,
     ) -> Result<InAppProductModel, ServerError> {
         let url = format!("https://androidpublisher.googleapis.com/androidpublisher/v3/applications/{package_name}/inappproducts/{sku}");
-        self.callout(&url, "inappproducts.get", Method::GET).await
+        self.callout(&url, "inappproducts.get", Method::GET)
+            .await?
+            .ok_or_else(|| missing("inappproducts.get"))
     }
 
     async fn consume_product_purchase(
@@ -167,7 +169,8 @@ where
     ) -> Result<(), ServerError> {
         let url = format!("https://androidpublisher.googleapis.com/androidpublisher/v3/applications/{package_name}/purchases/products/{product_id}/tokens/{token}:consume");
         self.callout(&url, "purchases.products.consume", Method::POST)
-            .await
+            .await?
+            .ok_or_else(|| missing("purchases.products.consume"))
     }
 }
 
@@ -190,12 +193,26 @@ impl<DS> GooglePlayDeveloperApiDatasourceImpl<DS>
 where
     DS: GoogleWorkloadIdentityDatasource,
 {
+    /// Reads a purchase.
+    async fn purchase_callout<T: DeserializeOwned + 'static>(
+        &self,
+        url: &str,
+        function_name: &str,
+    ) -> Result<T, ServerError> {
+        self.callout(url, function_name, Method::GET)
+            .await?
+            .ok_or_else(|| PurchaseNotFound::new())
+    }
+
+    /// `None` when Google Play answers that it has nothing under `url`: 404,
+    /// 410 for a purchase it no longer keeps, or 400 for a purchase token it
+    /// never issued.
     async fn callout<T: DeserializeOwned + 'static>(
         &self,
         url: &str,
         function_name: &str,
         method: Method,
-    ) -> Result<T, ServerError> {
+    ) -> Result<Option<T>, ServerError> {
         let client = reqwest::Client::new();
         let builder = client.request(method, url);
         let access_token = self
@@ -211,6 +228,12 @@ where
                 GooglePlayDeveloperApiError::with_debug(function_name, "callout failed to send", &e)
             })?;
 
+        if matches!(
+            response.status(),
+            StatusCode::NOT_FOUND | StatusCode::GONE | StatusCode::BAD_REQUEST
+        ) {
+            return Ok(None);
+        }
         if !response.status().is_success() {
             return Err(GooglePlayDeveloperApiError::with_debug(
                 function_name,
@@ -224,10 +247,10 @@ where
         //   Google, only server-to-server notifications do).
 
         if TypeId::of::<T>() == TypeId::of::<()>() {
-            return Ok(unsafe { std::mem::zeroed() }); // Safe because () has no data.
+            return Ok(Some(unsafe { std::mem::zeroed() })); // Safe because () has no data.
         }
 
-        response.json().await.map_err(|e| {
+        response.json().await.map(Some).map_err(|e| {
             GooglePlayDeveloperApiError::with_debug(
                 function_name,
                 "failed to parse callout response",
@@ -235,4 +258,14 @@ where
             )
         })
     }
+}
+
+// Helpers.
+// ----------------------------------------------------------------------------
+
+fn missing(function_name: &str) -> ServerError {
+    GooglePlayDeveloperApiError::new(
+        function_name,
+        "callout returned with a 400, 404 or 410 status code",
+    )
 }

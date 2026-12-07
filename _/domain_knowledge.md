@@ -13,6 +13,30 @@
 - Apple marks consumables as consumed immediately; Google requires an
   explicit `consume` call.
 
+## Subscriptions
+
+- The App Store keeps one purchase (the original transaction id) through
+  renewals, upgrades, downgrades and a new subscription after the old one
+  lapsed; every paid period is a transaction of its own. An earlier
+  transaction stays unrevoked and unexpired-looking after an upgrade, so a
+  subscription is read through its status (`GetAllSubscriptionStatuses`),
+  never through the transaction the caller holds.
+- Google Play keeps the purchase token through renewals, but issues a new one
+  for an upgrade, a downgrade or a re-signup before the subscription lapsed.
+  The new purchase names the old token (`linkedPurchaseToken`, reported as
+  `SubscriptionDetails::replaced_purchase_id`), and the old token then
+  unlocks nothing. A new subscription after a lapse has no such link.
+- `SubscriptionDetails::paid_period_id` is what tells one paid period from
+  the next: Apple's latest transaction id, Google's
+  `latestSuccessfulOrderId`. Google's `latestOrderId` also names an order
+  that is still unpaid in a grace period, so it counts only while the
+  subscription is active or cancelled.
+- Access lasts through a billing grace period (`expiration_time` is then the
+  end of that period) and through the rest of a cancelled period. It ends in
+  Apple's billing retry and Google's on-hold and paused states.
+- The refund of one period does not end a subscription that has renewed
+  since: it is reported as `SubscriptionExpiryChanged`, not as an end.
+
 ## Sandbox vs production
 
 - Apple sets `is_sandbox` inside the JWS payload.

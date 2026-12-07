@@ -42,7 +42,10 @@ pub struct SubscriptionPurchaseV2Model {
     /// signup order if it is not renewed yet, or the last recurring order id
     /// (success, pending, or declined order). For prepaid subscription, this is
     /// the order id associated with the queried purchase token.
-    pub(crate) latest_order_id: String,
+    ///
+    /// The API reference no longer lists this field, and names
+    /// `lineItems.latestSuccessfulOrderId` in its place.
+    pub(crate) latest_order_id: Option<String>,
     /// The purchase token of the old subscription if this subscription is one
     /// of the following:
     /// * Re-signup of a canceled but non-lapsed subscription.
@@ -288,6 +291,10 @@ pub(crate) struct SubscriptionPurchaseLineItem {
     /// up to nine fractional digits. Examples: "2014-10-02T15:01:23Z" and
     /// "2014-10-02T15:01:23.045123456Z".
     pub(crate) expiry_time: DateTime<Utc>,
+    /// The order id of the latest successful order associated with this item.
+    /// Not present if the item is not owned by the user yet (e.g. the item
+    /// being deferred replaced to).
+    pub(crate) latest_successful_order_id: Option<String>,
     /// The offer details for this item.
     pub(crate) offer_details: Option<OfferDetails>,
     /// Information for deferred item replacement.

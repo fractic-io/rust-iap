@@ -23,6 +23,7 @@ define_sensitive_error!(
     NotActive,
     "In-app-purchase exists, but is not currently valid / active."
 );
+define_sensitive_error!(PurchaseNotFound, "The store has no such purchase.");
 define_sensitive_error!(
     PurchaseOfAnotherProduct,
     "The purchase is not of the requested product: {details}.",

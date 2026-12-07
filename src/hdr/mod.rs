@@ -8,7 +8,8 @@ pub mod errors {
         AppStoreServerNotificationParseError, GoogleCloudRtdnNotificationParseError,
         GooglePlayDeveloperApiError, GooglePlayDeveloperApiInvalidResponse,
         GoogleWorkloadIdentityError, InvalidAppleSignature, InvalidGoogleSignature, InvalidJws,
-        NotActive, NotificationNotConfirmedByStore, PurchaseOfAnotherProduct, StoreNotConfigured,
+        NotActive, NotificationNotConfirmedByStore, PurchaseNotFound, PurchaseOfAnotherProduct,
+        StoreNotConfigured,
     };
 }
 

@@ -3,6 +3,7 @@ use serde::Deserialize;
 use crate::internal::rsc::iap::data::models::app_store_server_notifications::response_body_v2_decoded_payload_model::SubscriptionStatus;
 
 type JWSTransaction = String;
+type JWSRenewalInfo = String;
 
 /// Data structure returned by the App Store Server API when querying for the
 /// statuses of a customer's auto-renewable subscriptions.
@@ -45,4 +46,7 @@ pub(crate) struct LastTransactionsItem {
     /// Transaction information signed by the App Store, in JSON Web Signature
     /// (JWS) format.
     pub(crate) signed_transaction_info: JWSTransaction,
+    /// Subscription renewal information signed by the App Store, in JSON Web
+    /// Signature (JWS) format.
+    pub(crate) signed_renewal_info: Option<JWSRenewalInfo>,
 }
