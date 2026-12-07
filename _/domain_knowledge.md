@@ -48,6 +48,16 @@
   caller can decide what they unlock. Only testers the developer sets up, and
   App Review, can make them.
 
+## What the stores answer for a purchase they refuse
+
+- The App Store answers 404 from the production endpoint for a sandbox
+  purchase, so only a 404 from both endpoints means that it has none.
+- Google Play answers a purchase token it never issued with 400 and the
+  reason `invalid`, a token of another product with 400
+  `purchaseTokenDoesNotMatchProductId`, and a one-time purchase's token read
+  as a subscription with 404 `notFound`. A wrong package name is a 404 too
+  (`applicationNotFound`), which is a broken configuration and not a refusal.
+
 ## Prices
 
 - Prices are micro-units (1 000 000 µ = 1 unit), handled as `i64`.

@@ -6,7 +6,7 @@ use reqwest::{
     header::{AUTHORIZATION, CONTENT_LENGTH},
     Method, StatusCode,
 };
-use serde::de::DeserializeOwned;
+use serde::{de::DeserializeOwned, Deserialize};
 
 use crate::internal::{
     rsc::iap::data::datasources::google_workload_identity_datasource::{
@@ -204,9 +204,8 @@ where
             .ok_or_else(|| PurchaseNotFound::new())
     }
 
-    /// `None` when Google Play answers that it has nothing under `url`: 404,
-    /// 410 for a purchase it no longer keeps, or 400 for a purchase token it
-    /// never issued.
+    /// `None` when Google Play answers that it has no such purchase (see
+    /// `says_no_such_purchase`).
     async fn callout<T: DeserializeOwned + 'static>(
         &self,
         url: &str,
@@ -228,17 +227,16 @@ where
                 GooglePlayDeveloperApiError::with_debug(function_name, "callout failed to send", &e)
             })?;
 
-        if matches!(
-            response.status(),
-            StatusCode::NOT_FOUND | StatusCode::GONE | StatusCode::BAD_REQUEST
-        ) {
-            return Ok(None);
-        }
-        if !response.status().is_success() {
+        let status = response.status();
+        if !status.is_success() {
+            let body = response.text().await.unwrap_or_default();
+            if says_no_such_purchase(status, &body) {
+                return Ok(None);
+            }
             return Err(GooglePlayDeveloperApiError::with_debug(
                 function_name,
-                &format!("callout returned with {} status code", response.status()),
-                &response.text().await.unwrap_or_default(),
+                &format!("callout returned with {status} status code"),
+                &body,
             ));
         }
 
@@ -266,6 +264,84 @@ where
 fn missing(function_name: &str) -> ServerError {
     GooglePlayDeveloperApiError::new(
         function_name,
-        "callout returned with a 400, 404 or 410 status code",
+        "Google Play has no purchase under the callout's URL",
     )
+}
+
+/// Whether an error answer says that Google Play has no purchase under the
+/// requested URL, as opposed to a request it could not serve. Only the first
+/// lets a caller refuse the purchase, so an answer counts only when it is
+/// about the purchase:
+///
+/// - 410: the purchase is too old to be kept.
+/// - 404, unless it is the application that was not found, which is a wrong
+///   package name in the configuration.
+/// - 400 with the reason `invalid` (a token Google Play never issued) or
+///   `purchaseTokenDoesNotMatchProductId` (a token of another product).
+fn says_no_such_purchase(status: StatusCode, body: &str) -> bool {
+    #[derive(Deserialize)]
+    struct ErrorBody {
+        error: ErrorDetails,
+    }
+    #[derive(Deserialize)]
+    struct ErrorDetails {
+        #[serde(default)]
+        errors: Vec<ErrorItem>,
+    }
+    #[derive(Deserialize)]
+    struct ErrorItem {
+        reason: Option<String>,
+    }
+    let reason = serde_json::from_str::<ErrorBody>(body)
+        .ok()
+        .and_then(|body| body.error.errors.into_iter().next())
+        .and_then(|item| item.reason);
+    match status {
+        StatusCode::GONE => true,
+        StatusCode::NOT_FOUND => reason.as_deref() != Some("applicationNotFound"),
+        StatusCode::BAD_REQUEST => matches!(
+            reason.as_deref(),
+            Some("invalid" | "purchaseTokenDoesNotMatchProductId")
+        ),
+        _ => false,
+    }
+}
+
+// Tests.
+// ----------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn error_body(code: u16, reason: &str) -> String {
+        format!(
+            r#"{{"error": {{"code": {code}, "message": "m", "errors": [{{"message": "m", "domain": "global", "reason": "{reason}"}}]}}}}"#
+        )
+    }
+
+    #[test]
+    fn test_only_answers_about_the_purchase_say_that_it_does_not_exist() {
+        let says = |status: StatusCode, reason: &str| {
+            says_no_such_purchase(status, &error_body(status.as_u16(), reason))
+        };
+        // A token Google Play never issued, a token of another product, and
+        // a one-time purchase's token read as a subscription.
+        assert!(says(StatusCode::BAD_REQUEST, "invalid"));
+        assert!(says(
+            StatusCode::BAD_REQUEST,
+            "purchaseTokenDoesNotMatchProductId"
+        ));
+        assert!(says(StatusCode::NOT_FOUND, "notFound"));
+        assert!(says_no_such_purchase(StatusCode::GONE, ""));
+        assert!(says_no_such_purchase(StatusCode::NOT_FOUND, "not JSON"));
+
+        // A wrong package name, a request Google Play calls malformed for
+        // another reason, and what is not about the request at all.
+        assert!(!says(StatusCode::NOT_FOUND, "applicationNotFound"));
+        assert!(!says(StatusCode::BAD_REQUEST, "required"));
+        assert!(!says_no_such_purchase(StatusCode::BAD_REQUEST, "not JSON"));
+        assert!(!says(StatusCode::FORBIDDEN, "permissionDenied"));
+        assert!(!says(StatusCode::INTERNAL_SERVER_ERROR, "backendError"));
+    }
 }
