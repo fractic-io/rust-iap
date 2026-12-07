@@ -601,8 +601,9 @@ impl NotificationDetails {
                     }
                 }
 
-                // An upgrade takes effect at once, with a new transaction of
-                // the new product. A downgrade waits for the next renewal.
+                // Of the changes to a renewal preference only an upgrade
+                // takes effect at once, with a new transaction of the new
+                // product. A downgrade waits for the next renewal.
                 (an::NotificationType::DidRenew, _)
                 | (
                     an::NotificationType::DidFailToRenew,
@@ -629,9 +630,6 @@ impl NotificationDetails {
                         )
                     {
                         return Ok(NotificationDetails::Other);
-                    }
-                    if notification.notification_type == an::NotificationType::DidRenew {
-                        app_store_transaction(app_store_server_api_datasource, &reported).await?;
                     }
                     // A reversed refund restores a period that may have
                     // ended since; only a still revoked subscription denies it.

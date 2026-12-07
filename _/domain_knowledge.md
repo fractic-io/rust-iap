@@ -26,37 +26,12 @@
   The new purchase names the old token (`linkedPurchaseToken`, reported as
   `SubscriptionDetails::replaced_purchase_id`), and the old token then
   unlocks nothing. A new subscription after a lapse has no such link.
-- `SubscriptionDetails::paid_period_id` is what tells one paid period from
-  the next: Apple's latest transaction id, Google's
-  `latestSuccessfulOrderId`. Google's `latestOrderId` also names an order
-  that is still unpaid in a grace period, so it counts only while the
-  subscription is active or cancelled.
-- Access lasts through a billing grace period (`expiration_time` is then the
-  end of that period) and through the rest of a cancelled period. It ends in
-  Apple's billing retry and Google's on-hold and paused states.
-- The refund of one period does not end a subscription that has renewed
-  since: it is reported as `SubscriptionExpiryChanged`, not as an end.
-
-## Sandbox vs production
-
-- Apple sets `is_sandbox` inside the JWS payload.
-- Google marks a test purchase in the API answer (`purchaseType`,
-  `testPurchase`).
-- `verify_and_get_details` accepts purchases made in a store's test mode
-  instead of rejecting them, because Apple's App Review team buys in test mode
-  against the production backend. It marks them with `is_sandbox` so that the
-  caller can decide what they unlock. Only testers the developer sets up, and
-  App Review, can make them.
-
-## What the stores answer for a purchase they refuse
-
-- The App Store answers 404 from the production endpoint for a sandbox
-  purchase, so only a 404 from both endpoints means that it has none.
-- Google Play answers a purchase token it never issued with 400 and the
-  reason `invalid`, a token of another product with 400
-  `purchaseTokenDoesNotMatchProductId`, and a one-time purchase's token read
-  as a subscription with 404 `notFound`. A wrong package name is a 404 too
-  (`applicationNotFound`), which is a broken configuration and not a refusal.
+- Google's `latestOrderId` names the latest order whether or not it was paid,
+  such as the unpaid one of a grace period, and the API reference no longer
+  lists it. `lineItems[].latestSuccessfulOrderId` names the last paid one.
+- Access lasts through a billing grace period and through the rest of a
+  cancelled period. It ends in Apple's billing retry and in Google's on-hold
+  and paused states.
 
 ## Prices
 
