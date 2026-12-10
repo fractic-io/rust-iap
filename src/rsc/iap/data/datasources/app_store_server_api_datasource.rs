@@ -1,5 +1,5 @@
 use async_trait::async_trait;
-use chrono::{TimeDelta, Utc};
+use chrono::{DateTime, TimeDelta, Utc};
 use fractic_server_error::ServerError;
 use jsonwebtoken::{Algorithm, EncodingKey, Header};
 use reqwest::{header::AUTHORIZATION, Method, StatusCode};
@@ -48,8 +48,8 @@ pub(crate) trait AppStoreServerApiDatasource: Send + Sync {
     /// https://developer.apple.com/documentation/appstoreserverapi/get_all_subscription_statuses
     ///
     /// Returns the current status of the subscription that began with the
-    /// given transaction, its most recent transaction and its renewal
-    /// information.
+    /// given transaction, its most recent transaction and, from its renewal
+    /// information, the end of its billing grace period.
     ///
     /// originalTransactionId:
     ///   The original transaction identifier of the subscription.
@@ -66,12 +66,12 @@ pub(crate) trait AppStoreServerApiDatasource: Send + Sync {
     async fn request_test_notification(&self, sandbox: bool) -> Result<String, ServerError>;
 }
 
-/// A subscription's status, its most recent transaction and, when the App
-/// Store sends it, its renewal information.
+/// A subscription's status, its most recent transaction and, while it is in
+/// a billing grace period, when that period ends.
 pub(crate) type AppStoreSubscription = (
     SubscriptionStatus,
     JwsTransactionDecodedPayloadModel,
-    Option<JwsRenewalInfoDecodedPayloadModel>,
+    Option<DateTime<Utc>>,
 );
 
 pub(crate) struct AppStoreServerApiDatasourceImpl {
@@ -102,7 +102,11 @@ impl AppStoreServerApiDatasource for AppStoreServerApiDatasourceImpl {
                 Method::GET,
             )
             .await?;
-        validate_and_parse_apple_jws(&response_wrapper.signed_transaction_info).await
+        signed_answer(
+            "GetTransactionInfo",
+            &response_wrapper.signed_transaction_info,
+        )
+        .await
     }
 
     async fn get_subscription_status(
@@ -129,13 +133,28 @@ impl AppStoreServerApiDatasource for AppStoreServerApiDatasourceImpl {
             .flat_map(|group| group.last_transactions)
             .find(|item| item.original_transaction_id == original_transaction_id)
             .ok_or_else(|| PurchaseNotFound::new())?;
+        // The renewal information is read only where it is needed, so that
+        // a value in it that this crate does not know cannot fail the status
+        // of a subscription outside a grace period.
+        let grace_period_expires = match (subscription.status, &subscription.signed_renewal_info) {
+            (SubscriptionStatus::BillingGracePeriod, Some(renewal_info)) => {
+                signed_answer::<JwsRenewalInfoDecodedPayloadModel>(
+                    "GetAllSubscriptionStatuses",
+                    renewal_info,
+                )
+                .await?
+                .grace_period_expires_date
+            }
+            _ => None,
+        };
         Ok((
             subscription.status,
-            validate_and_parse_apple_jws(&subscription.signed_transaction_info).await?,
-            match &subscription.signed_renewal_info {
-                Some(renewal_info) => Some(validate_and_parse_apple_jws(renewal_info).await?),
-                None => None,
-            },
+            signed_answer(
+                "GetAllSubscriptionStatuses",
+                &subscription.signed_transaction_info,
+            )
+            .await?,
+            grace_period_expires,
         ))
     }
 
@@ -298,6 +317,23 @@ impl AppStoreServerApiDatasourceImpl {
 // Helpers.
 // ----------------------------------------------------------------------------
 
+/// What the App Store signed in its answer to `function_name`. An answer that
+/// cannot be verified or read says nothing about the purchase, so it is an
+/// error of the call: the sensitive error it would otherwise end in tells a
+/// caller that the store refuses the purchase.
+async fn signed_answer<T: DeserializeOwned>(
+    function_name: &str,
+    jws: &str,
+) -> Result<T, ServerError> {
+    validate_and_parse_apple_jws(jws).await.map_err(|e| {
+        AppStoreServerApiError::with_debug(
+            function_name,
+            "the signed answer could not be verified or read",
+            &e,
+        )
+    })
+}
+
 /// Whether an error answer says that the App Store has no such transaction,
 /// as opposed to a request it could not serve. Only the first lets a caller
 /// refuse the purchase. Apple answers both with 404 and tells them apart by
@@ -320,6 +356,7 @@ fn says_no_such_purchase(status: StatusCode, body: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use fractic_server_error::ServerErrorBehaviour;
     use jsonwebtoken::{DecodingKey, Validation};
     use openssl::{
         ec::{EcGroup, EcKey},
@@ -334,6 +371,18 @@ mod tests {
     fn api_key() -> PKey<Private> {
         let group = EcGroup::from_curve_name(Nid::X9_62_PRIME256V1).unwrap();
         PKey::from_ec_key(EcKey::generate(&group).unwrap()).unwrap()
+    }
+
+    #[tokio::test]
+    async fn test_unreadable_signed_answer_is_an_error_of_the_call() {
+        let unreadable =
+            signed_answer::<JwsTransactionDecodedPayloadModel>("GetTransactionInfo", "not a JWS")
+                .await
+                .unwrap_err();
+        assert_eq!(
+            unreadable.behaviour(),
+            ServerErrorBehaviour::ReturnInternalServerError
+        );
     }
 
     #[test]
