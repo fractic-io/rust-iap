@@ -17,8 +17,8 @@ tokens are cached and renewed by `TokenCache` (`rsc/iap/data/+.rs`).
 - Security-sensitive. `data/processors/apple_jws.rs` checks Apple's JWS
   chains against the one certificate in `res/trust/` (Apple Root CA G3), and
   Google's notifications are checked against the Google JWK set. Never log
-  tokens or receipts, and never write secrets to disk. Purchase history is the
-  caller's business, not this crate's.
+  tokens or receipts, and never write secrets to disk. The crate keeps no
+  record of purchases: storing them is up to the caller.
 
 ## Docs
 
