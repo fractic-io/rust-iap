@@ -48,7 +48,7 @@ use crate::internal::{
                 IapUpdateNotification, NotificationDetails, SubscriptionEndReason,
             },
         },
-        repositories::iap_repository::{IapRepository, TypedProductId},
+        repositories::iap_repository::{IapRepository, StorePurchase, TypedProductId},
     },
 };
 
@@ -363,7 +363,7 @@ impl<U: IapTypeSpecificDetails> IapDetails<U> {
             } else {
                 None
             },
-            type_specific_details: T::extract_details_from_apple_transaction(&m)?,
+            type_specific_details: T::details_of(&m)?,
         })
     }
 
@@ -393,7 +393,7 @@ impl<U: IapTypeSpecificDetails> IapDetails<U> {
                 .as_ref()
                 .map(|p| PriceInfo::from_google_in_app_product_model(p, &m.region_code))
                 .transpose()?,
-            type_specific_details: T::extract_details_from_google_product_purchase(&m)?,
+            type_specific_details: T::details_of(&m)?,
         })
     }
 
@@ -428,7 +428,7 @@ impl<U: IapTypeSpecificDetails> IapDetails<U> {
                 .as_ref()
                 .map(|p| PriceInfo::from_google_in_app_product_model(p, &m.region_code))
                 .transpose()?,
-            type_specific_details: T::extract_details_from_google_subscription_purchase(&m)?,
+            type_specific_details: T::details_of(&m)?,
         })
     }
 }
@@ -456,85 +456,61 @@ impl PriceInfo {
     }
 }
 
-impl TypedProductId for IapNonConsumableId {
-    type DetailsType = NonConsumableDetails;
-
-    fn extract_details_from_apple_transaction(
-        _m: &at::JwsTransactionDecodedPayloadModel,
-    ) -> Result<Self::DetailsType, ServerError> {
+impl StorePurchase for at::JwsTransactionDecodedPayloadModel {
+    fn non_consumable_details(&self) -> Result<NonConsumableDetails, ServerError> {
         Ok(NonConsumableDetails {})
     }
 
-    fn extract_details_from_google_product_purchase(
-        _m: &gp::ProductPurchaseModel,
-    ) -> Result<Self::DetailsType, ServerError> {
-        Ok(NonConsumableDetails {})
-    }
-
-    fn extract_details_from_google_subscription_purchase(
-        _m: &gs::SubscriptionPurchaseV2Model,
-    ) -> Result<Self::DetailsType, ServerError> {
-        unreachable!()
-    }
-}
-
-impl TypedProductId for IapConsumableId {
-    type DetailsType = ConsumableDetails;
-
-    fn extract_details_from_apple_transaction(
-        m: &at::JwsTransactionDecodedPayloadModel,
-    ) -> Result<Self::DetailsType, ServerError> {
+    fn consumable_details(&self) -> Result<ConsumableDetails, ServerError> {
         Ok(ConsumableDetails {
             is_consumed: Unknown,
-            quantity: m.quantity.map(|q| q as i64).unwrap_or(1),
+            quantity: self.quantity.map(|q| q as i64).unwrap_or(1),
         })
     }
 
-    fn extract_details_from_google_product_purchase(
-        m: &gp::ProductPurchaseModel,
-    ) -> Result<Self::DetailsType, ServerError> {
-        Ok(ConsumableDetails {
-            is_consumed: Known(m.consumption_state == gp::ConsumptionState::Consumed),
-            quantity: m.quantity.map(|q| q as i64).unwrap_or(1),
-        })
-    }
-
-    fn extract_details_from_google_subscription_purchase(
-        _m: &gs::SubscriptionPurchaseV2Model,
-    ) -> Result<Self::DetailsType, ServerError> {
-        unreachable!()
-    }
-}
-
-impl TypedProductId for IapSubscriptionId {
-    type DetailsType = SubscriptionDetails;
-
-    fn extract_details_from_apple_transaction(
-        m: &at::JwsTransactionDecodedPayloadModel,
-    ) -> Result<Self::DetailsType, ServerError> {
+    fn subscription_details(&self) -> Result<SubscriptionDetails, ServerError> {
         Ok(SubscriptionDetails {
-            expiration_time: m.expires_date.ok_or_else(|| {
+            expiration_time: self.expires_date.ok_or_else(|| {
                 AppStoreServerApiInvalidResponse::new(
                     "subscription's transaction info did not contain expiration date",
                 )
             })?,
             // The App Store makes a transaction only for a period that was
             // paid for.
-            paid_period_id: Some(m.transaction_id.clone()),
+            paid_period_id: Some(self.transaction_id.clone()),
             replaced_purchase_id: None,
         })
     }
+}
 
-    fn extract_details_from_google_product_purchase(
-        _m: &gp::ProductPurchaseModel,
-    ) -> Result<Self::DetailsType, ServerError> {
+impl StorePurchase for gp::ProductPurchaseModel {
+    fn non_consumable_details(&self) -> Result<NonConsumableDetails, ServerError> {
+        Ok(NonConsumableDetails {})
+    }
+
+    fn consumable_details(&self) -> Result<ConsumableDetails, ServerError> {
+        Ok(ConsumableDetails {
+            is_consumed: Known(self.consumption_state == gp::ConsumptionState::Consumed),
+            quantity: self.quantity.map(|q| q as i64).unwrap_or(1),
+        })
+    }
+
+    fn subscription_details(&self) -> Result<SubscriptionDetails, ServerError> {
+        unreachable!()
+    }
+}
+
+impl StorePurchase for gs::SubscriptionPurchaseV2Model {
+    fn non_consumable_details(&self) -> Result<NonConsumableDetails, ServerError> {
         unreachable!()
     }
 
-    fn extract_details_from_google_subscription_purchase(
-        m: &gs::SubscriptionPurchaseV2Model,
-    ) -> Result<Self::DetailsType, ServerError> {
-        let line_item = m
+    fn consumable_details(&self) -> Result<ConsumableDetails, ServerError> {
+        unreachable!()
+    }
+
+    fn subscription_details(&self) -> Result<SubscriptionDetails, ServerError> {
+        let line_item = self
             .line_items
             .iter()
             .max_by_key(|li| li.expiry_time)
@@ -548,8 +524,8 @@ impl TypedProductId for IapSubscriptionId {
             paid_period_id: line_item
                 .latest_successful_order_id
                 .clone()
-                .or_else(|| m.latest_paid_order_id()),
-            replaced_purchase_id: m
+                .or_else(|| self.latest_paid_order_id()),
+            replaced_purchase_id: self
                 .linked_purchase_token
                 .clone()
                 .map(IapPurchaseId::GooglePlayPurchaseToken),
