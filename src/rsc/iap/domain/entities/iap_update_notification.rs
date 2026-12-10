@@ -51,16 +51,15 @@ pub enum NotificationDetails {
         details: IapDetails<SubscriptionDetails>,
         reason: SubscriptionEndReason,
     },
-    /// Any events that change the expiry of a subscription. This is most
-    /// commonly renewal, but also includes things like grace periods.
+    /// Any event that leaves the subscription active with another expiry or
+    /// product: most commonly a renewal, but also a grace period, a deferral,
+    /// an upgrade, or the refund of an earlier period. `product_id` is the
+    /// product the subscription is of now, and `details.paid_period_id` tells
+    /// a newly paid period from the other changes.
     SubscriptionExpiryChanged {
         application_id: String,
         product_id: IapSubscriptionId,
         purchase_id: IapPurchaseId,
-        /// If the change occurred because of a renewal, this is set to a
-        /// store-specific identifier of the renewal transaction (note: this may
-        /// differ from the type of identifier used for 'purchase_id').
-        renewal_id: Option<String>,
         details: IapDetails<SubscriptionDetails>,
     },
     Other,

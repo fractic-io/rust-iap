@@ -37,10 +37,17 @@ impl IapUtil {
     /// also be populated. For Google Play purchases, this requires an
     /// additional callout.
     ///
-    /// This callout will fail if the purchase does not exist, if it is not
-    /// in an active state (ex. voided or subscription cancelled), or with
-    /// `PurchaseOfAnotherProduct` if it is not a purchase of `product_id` in
-    /// this application.
+    /// The store refuses a purchase with one of three errors, all of which
+    /// answer the client as unauthorized: `PurchaseNotFound` when it has no
+    /// such purchase, `PurchaseOfAnotherProduct` when the purchase is not of
+    /// `product_id` in this application, and `NotActive` when it unlocks
+    /// nothing now (see `IapDetails::is_active`). Any other error means the
+    /// store could not be asked, which says nothing about the purchase.
+    ///
+    /// A subscription is reported as it stands now, whichever of its
+    /// transactions `purchase_id` names: `product_id` is checked against the
+    /// product it has after an upgrade, and `SubscriptionDetails` names its
+    /// last paid period.
     ///
     /// A purchase made in the store's test environment (App Store sandbox or
     /// TestFlight, a Google Play license tester) is verified like any other

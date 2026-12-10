@@ -108,6 +108,21 @@ where
                     .server_api_datasource
                     .get_transaction_info(transaction_id)
                     .await?;
+                // A subscription is what its most recent transaction says,
+                // whichever of its transactions the caller holds: an earlier
+                // one stays unrevoked after a renewal, an upgrade or the end
+                // of the subscription.
+                let m = match T::product_type() {
+                    _ProductIdType::Subscription => {
+                        app_store_subscription(
+                            &app_store.server_api_datasource,
+                            &m,
+                            &an::SubscriptionStatus::ALL,
+                        )
+                        .await?
+                    }
+                    _ProductIdType::Consumable | _ProductIdType::NonConsumable => m,
+                };
                 m.ensure_purchase_of(&app_store.bundle_id, product_id.sku())?;
                 IapDetails::from_apple_transaction::<T>(m, include_price_info)?
             }
@@ -318,10 +333,11 @@ impl<U: IapTypeSpecificDetails> IapDetails<U> {
     ) -> Result<Self, ServerError> {
         Ok(IapDetails {
             cannonical_id: IapPurchaseId::AppStoreTransactionId(m.original_transaction_id.clone()),
-            // NOTE: For subscriptions, we should also check the expiry date.
-            // This field is only present for subscriptions, so assume true if
-            // it is not present (its presence for subscriptions is validated by
-            // subscription-specific parsing logic later on).
+            // NOTE: For subscriptions, we should also check the expiry date,
+            // which `app_store_subscription` moved to the end of a grace
+            // period. This field is only present for subscriptions, so assume
+            // true if it is not present (its presence for subscriptions is
+            // validated by subscription-specific parsing logic later on).
             is_active: m.revocation_date.is_none()
                 && m.revocation_reason.is_none()
                 && m.expires_date
@@ -388,15 +404,7 @@ impl<U: IapTypeSpecificDetails> IapDetails<U> {
     ) -> Result<Self, ServerError> {
         Ok(IapDetails {
             cannonical_id: purchase_id,
-            // NOTE: Certain states (ex. SubscriptionStateCanceled) may indicate
-            // the subscription is no longer being renewed, but it may still be
-            // active if it has not yet expired.
-            is_active: (m.subscription_state == gs::SubscriptionState::SubscriptionStateActive
-                || m.subscription_state == gs::SubscriptionState::SubscriptionStatePaused
-                || m.subscription_state == gs::SubscriptionState::SubscriptionStateOnHold
-                || m.subscription_state == gs::SubscriptionState::SubscriptionStateCanceled
-                || m.subscription_state == gs::SubscriptionState::SubscriptionStateInGracePeriod)
-                && m.expires_in_future(),
+            is_active: m.is_entitled(),
             is_sandbox: m.test_purchase.is_some(),
             is_finalized_by_client: match m.acknowledgement_state {
                 gs::AcknowledgementState::AcknowledgementStateAcknowledged => Known(true),
@@ -510,6 +518,10 @@ impl TypedProductId for IapSubscriptionId {
                     "subscription's transaction info did not contain expiration date",
                 )
             })?,
+            // The App Store makes a transaction only for a period that was
+            // paid for.
+            paid_period_id: Some(m.transaction_id.clone()),
+            replaced_purchase_id: None,
         })
     }
 
@@ -522,17 +534,25 @@ impl TypedProductId for IapSubscriptionId {
     fn extract_details_from_google_subscription_purchase(
         m: &gs::SubscriptionPurchaseV2Model,
     ) -> Result<Self::DetailsType, ServerError> {
+        let line_item = m
+            .line_items
+            .iter()
+            .max_by_key(|li| li.expiry_time)
+            .ok_or_else(|| {
+                GooglePlayDeveloperApiInvalidResponse::new(
+                    "subscription did not have any line items",
+                )
+            })?;
         Ok(SubscriptionDetails {
-            expiration_time: m
-                .line_items
-                .iter()
-                .max_by_key(|li| li.expiry_time)
-                .ok_or_else(|| {
-                    GooglePlayDeveloperApiInvalidResponse::new(
-                        "subscription did not have any line items",
-                    )
-                })?
-                .expiry_time,
+            expiration_time: line_item.expiry_time,
+            paid_period_id: line_item
+                .latest_successful_order_id
+                .clone()
+                .or_else(|| m.latest_paid_order_id()),
+            replaced_purchase_id: m
+                .linked_purchase_token
+                .clone()
+                .map(IapPurchaseId::GooglePlayPurchaseToken),
         })
     }
 }
@@ -581,10 +601,17 @@ impl NotificationDetails {
                     }
                 }
 
+                // Of the changes to a renewal preference only an upgrade
+                // takes effect at once, with a new transaction of the new
+                // product. A downgrade waits for the next renewal.
                 (an::NotificationType::DidRenew, _)
                 | (
                     an::NotificationType::DidFailToRenew,
                     Some(an::NotificationSubtype::GracePeriod),
+                )
+                | (
+                    an::NotificationType::DidChangeRenewalPref,
+                    Some(an::NotificationSubtype::Upgrade),
                 )
                 | (an::NotificationType::RefundReversed, _)
                 | (an::NotificationType::RenewalExtended, _) => {
@@ -604,16 +631,6 @@ impl NotificationDetails {
                     {
                         return Ok(NotificationDetails::Other);
                     }
-                    let renewal_id =
-                        if notification.notification_type == an::NotificationType::DidRenew {
-                            Some(
-                                app_store_transaction(app_store_server_api_datasource, &reported)
-                                    .await?
-                                    .transaction_id,
-                            )
-                        } else {
-                            None
-                        };
                     // A reversed refund restores a period that may have
                     // ended since; only a still revoked subscription denies it.
                     let expected: &[an::SubscriptionStatus] = if is_refund_reversal {
@@ -633,7 +650,6 @@ impl NotificationDetails {
                         purchase_id: IapPurchaseId::AppStoreTransactionId(
                             latest.original_transaction_id.clone(),
                         ),
-                        renewal_id,
                         details: IapDetails::from_apple_transaction::<IapSubscriptionId>(
                             latest, false,
                         )?,
@@ -722,21 +738,43 @@ impl NotificationDetails {
                             is_refunded: notification.notification_type
                                 == an::NotificationType::Refund,
                         },
-                        _ => NotificationDetails::SubscriptionEnded {
-                            application_id: data.bundle_id,
-                            product_id: IapSubscriptionId(transaction_info.product_id.clone()),
-                            purchase_id: IapPurchaseId::AppStoreTransactionId(
-                                transaction_info.original_transaction_id.clone(),
-                            ),
-                            details: IapDetails::from_apple_transaction::<IapSubscriptionId>(
-                                transaction_info,
-                                false,
-                            )?,
-                            reason: SubscriptionEndReason::Voided {
-                                is_refunded: notification.notification_type
-                                    == an::NotificationType::Refund,
-                            },
-                        },
+                        _ => {
+                            let latest = app_store_subscription(
+                                app_store_server_api_datasource,
+                                &transaction_info,
+                                &an::SubscriptionStatus::ALL,
+                            )
+                            .await?;
+                            let application_id = data.bundle_id;
+                            let product_id = IapSubscriptionId(latest.product_id.clone());
+                            let purchase_id = IapPurchaseId::AppStoreTransactionId(
+                                latest.original_transaction_id.clone(),
+                            );
+                            let details = IapDetails::from_apple_transaction::<IapSubscriptionId>(
+                                latest, false,
+                            )?;
+                            // The refund of an earlier period leaves a
+                            // subscription that has renewed since as it is.
+                            if details.is_active {
+                                NotificationDetails::SubscriptionExpiryChanged {
+                                    application_id,
+                                    product_id,
+                                    purchase_id,
+                                    details,
+                                }
+                            } else {
+                                NotificationDetails::SubscriptionEnded {
+                                    application_id,
+                                    product_id,
+                                    purchase_id,
+                                    details,
+                                    reason: SubscriptionEndReason::Voided {
+                                        is_refunded: notification.notification_type
+                                            == an::NotificationType::Refund,
+                                    },
+                                }
+                            }
+                        }
                     }
                 }
 
@@ -820,15 +858,6 @@ impl NotificationDetails {
                     application_id,
                     product_id,
                     purchase_id: purchase_id.clone(),
-                    renewal_id: if notification.notification_type
-                        == gn::SubscriptionNotificationType::SubscriptionRenewed
-                        || notification.notification_type
-                            == gn::SubscriptionNotificationType::SubscriptionRecovered
-                    {
-                        Some(api_data.latest_order_id.clone())
-                    } else {
-                        None
-                    },
                     details: IapDetails::from_google_subscription_purchase::<IapSubscriptionId>(
                         purchase_id,
                         api_data,
@@ -1045,15 +1074,17 @@ async fn app_store_transaction<T: AppStoreServerApiDatasource>(
     Ok(transaction)
 }
 
-/// The most recent transaction of the subscription a notification reports on,
-/// provided the App Store has the subscription in one of the `expected`
-/// statuses.
+/// The most recent transaction of the subscription that the transaction
+/// `reported` belongs to, provided the App Store has the subscription in one
+/// of the `expected` statuses. It expires when the subscriber's access does:
+/// in a billing grace period at the end of that period, and in every status
+/// without access (billing retry included) not later than now.
 async fn app_store_subscription<T: AppStoreServerApiDatasource>(
     app_store_server_api_datasource: &T,
     reported: &at::JwsTransactionDecodedPayloadModel,
     expected: &[an::SubscriptionStatus],
 ) -> Result<at::JwsTransactionDecodedPayloadModel, ServerError> {
-    let (status, latest) = app_store_server_api_datasource
+    let (status, mut latest, renewal_info) = app_store_server_api_datasource
         .get_subscription_status(&reported.original_transaction_id)
         .await?;
     if !expected.contains(&status) {
@@ -1061,10 +1092,32 @@ async fn app_store_subscription<T: AppStoreServerApiDatasource>(
             "subscription is {status:?}"
         )));
     }
+    let now = chrono::Utc::now();
+    latest.expires_date = match status {
+        an::SubscriptionStatus::Active => latest.expires_date,
+        an::SubscriptionStatus::BillingGracePeriod => renewal_info
+            .and_then(|renewal_info| renewal_info.grace_period_expires_date)
+            .or(latest.expires_date),
+        an::SubscriptionStatus::Expired
+        | an::SubscriptionStatus::BillingRetry
+        | an::SubscriptionStatus::Revoked => latest.expires_date.map(|expiry| expiry.min(now)),
+    };
     Ok(latest)
 }
 
 impl gs::SubscriptionPurchaseV2Model {
+    /// The order of the period the subscriber last paid for, from the field
+    /// that names the latest order whether or not it was paid.
+    fn latest_paid_order_id(&self) -> Option<String> {
+        matches!(
+            self.subscription_state,
+            gs::SubscriptionState::SubscriptionStateActive
+                | gs::SubscriptionState::SubscriptionStateCanceled
+        )
+        .then(|| self.latest_order_id.clone())
+        .flatten()
+    }
+
     fn expires_in_future(&self) -> bool {
         self.line_items
             .iter()
@@ -1121,9 +1174,12 @@ mod tests {
     use chrono::{Duration, Utc};
     use serde_json::{json, Value};
 
-    use crate::internal::rsc::iap::data::models::{
-        app_store_server_api::jws_renewal_info_decoded_payload_model::JwsRenewalInfoDecodedPayloadModel,
-        google_cloud_rtdn_notifications::pub_sub_model::PubSubModel,
+    use crate::internal::rsc::iap::data::{
+        datasources::app_store_server_api_datasource::AppStoreSubscription,
+        models::{
+            app_store_server_api::jws_renewal_info_decoded_payload_model::JwsRenewalInfoDecodedPayloadModel,
+            google_cloud_rtdn_notifications::pub_sub_model::PubSubModel,
+        },
     };
 
     use super::*;
@@ -1140,6 +1196,9 @@ mod tests {
     struct AppStore {
         transactions: HashMap<&'static str, Value>,
         subscriptions: HashMap<&'static str, (an::SubscriptionStatus, Value)>,
+        /// The end of the billing grace period of every subscription, in
+        /// milliseconds.
+        grace_period_expires: Option<i64>,
     }
 
     #[async_trait]
@@ -1154,15 +1213,20 @@ mod tests {
         async fn get_subscription_status(
             &self,
             original_transaction_id: &str,
-        ) -> Result<
-            (
-                an::SubscriptionStatus,
-                at::JwsTransactionDecodedPayloadModel,
-            ),
-            ServerError,
-        > {
+        ) -> Result<AppStoreSubscription, ServerError> {
             let (status, latest) = &self.subscriptions[original_transaction_id];
-            Ok((*status, parsed(latest)))
+            let renewal_info = self.grace_period_expires.map(|grace_period_expires| {
+                parsed(&json!({
+                    "autoRenewProductId": "product",
+                    "autoRenewStatus": 1,
+                    "environment": "Production",
+                    "gracePeriodExpiresDate": grace_period_expires,
+                    "isInBillingRetryPeriod": true,
+                    "productId": "product",
+                    "signedDate": Utc::now().timestamp_millis(),
+                }))
+            });
+            Ok((*status, parsed(latest), renewal_info))
         }
 
         async fn request_test_notification(&self, _sandbox: bool) -> Result<String, ServerError> {
@@ -1173,6 +1237,7 @@ mod tests {
     /// The notification a caller posts, already decoded.
     struct AppleNotification {
         notification_type: &'static str,
+        subtype: Option<&'static str>,
         transaction: Value,
     }
 
@@ -1192,6 +1257,7 @@ mod tests {
             Ok((
                 parsed(&json!({
                     "notificationType": self.notification_type,
+                    "subtype": self.subtype,
                     "data": { "bundleId": "app", "environment": "Production" },
                     "version": "2.0",
                     "signedDate": Utc::now().timestamp_millis(),
@@ -1315,6 +1381,7 @@ mod tests {
     fn apple_test_notification() -> AppleNotification {
         AppleNotification {
             notification_type: "TEST",
+            subtype: None,
             transaction: json!({}),
         }
     }
@@ -1329,6 +1396,7 @@ mod tests {
                 store,
                 AppleNotification {
                     notification_type,
+                    subtype: None,
                     transaction: reported,
                 },
             ),
@@ -1402,6 +1470,7 @@ mod tests {
         AppStore {
             subscriptions: HashMap::from([("1", (status, latest.clone()))]),
             transactions: HashMap::from([("1", latest.clone()), ("2", latest)]),
+            grace_period_expires: None,
         }
     }
 
@@ -1559,6 +1628,203 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn apple_subscription_is_what_its_latest_transaction_says() {
+        let subscription = |id: &str| IapPurchaseId::AppStoreTransactionId(id.to_owned());
+        let verify_subscription = |sku: &str, purchase_id: IapPurchaseId, store: AppStore| {
+            verify(
+                IapSubscriptionId(sku.to_owned()),
+                purchase_id,
+                store,
+                Play::default(),
+            )
+        };
+        // The first period has ended and stays unrevoked; the subscription
+        // renewed as period 2.
+        let renewed = || AppStore {
+            subscriptions: HashMap::from([(
+                "1",
+                (an::SubscriptionStatus::Active, subscription_period("2", 30)),
+            )]),
+            transactions: HashMap::from([
+                ("1", subscription_period("1", -1)),
+                ("2", subscription_period("2", 30)),
+            ]),
+            grace_period_expires: None,
+        };
+        for held in ["1", "2"] {
+            let details = verify_subscription("product", subscription(held), renewed())
+                .await
+                .unwrap();
+            assert!(
+                matches!(&details.cannonical_id, IapPurchaseId::AppStoreTransactionId(id) if id == "1")
+            );
+            assert_eq!(
+                details.type_specific_details.paid_period_id.as_deref(),
+                Some("2")
+            );
+            assert!(details.type_specific_details.expiration_time > Utc::now());
+        }
+
+        // After an upgrade the earlier transaction still has time left, but
+        // the subscription is of the new product.
+        let upgraded = || AppStore {
+            subscriptions: HashMap::from([(
+                "1",
+                (
+                    an::SubscriptionStatus::Active,
+                    transaction(
+                        "Auto-Renewable Subscription",
+                        "2",
+                        json!({ "productId": "premium", "expiresDate": millis(30) }),
+                    ),
+                ),
+            )]),
+            transactions: HashMap::from([(
+                "1",
+                transaction(
+                    "Auto-Renewable Subscription",
+                    "1",
+                    json!({ "expiresDate": millis(20), "isUpgraded": true }),
+                ),
+            )]),
+            grace_period_expires: None,
+        };
+        assert!(
+            verify_subscription("product", subscription("1"), upgraded())
+                .await
+                .is_err()
+        );
+        assert!(
+            verify_subscription("premium", subscription("1"), upgraded())
+                .await
+                .is_ok()
+        );
+
+        // Ended subscriptions unlock nothing, whatever the transaction held.
+        for status in [
+            an::SubscriptionStatus::Expired,
+            an::SubscriptionStatus::BillingRetry,
+        ] {
+            let ended = app_store_subscription_is(status, subscription_period("2", -1));
+            assert!(verify_subscription("product", subscription("1"), ended)
+                .await
+                .is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn apple_grace_period_keeps_the_subscription_active_until_it_ends() {
+        let in_grace = || AppStore {
+            grace_period_expires: Some(millis(6)),
+            ..app_store_subscription_is(
+                an::SubscriptionStatus::BillingGracePeriod,
+                subscription_period("2", -1),
+            )
+        };
+        let details = verify(
+            IapSubscriptionId("product".to_owned()),
+            apple_purchase(),
+            in_grace(),
+            Play::default(),
+        )
+        .await
+        .unwrap();
+        let expires_in = details.type_specific_details.expiration_time - Utc::now();
+        assert!(expires_in > Duration::days(5), "{expires_in}");
+
+        let notified = apple(
+            "DID_FAIL_TO_RENEW",
+            subscription_period("2", -1),
+            in_grace(),
+        )
+        .await;
+        // Without the grace-period subtype the notification reports an end,
+        // which a subscription in grace does not bear out.
+        assert!(notified.is_err());
+    }
+
+    #[tokio::test]
+    async fn apple_upgrade_is_a_change_to_the_new_product() {
+        let upgraded = AppStore {
+            subscriptions: HashMap::from([(
+                "1",
+                (
+                    an::SubscriptionStatus::Active,
+                    transaction(
+                        "Auto-Renewable Subscription",
+                        "3",
+                        json!({ "productId": "premium", "expiresDate": millis(30) }),
+                    ),
+                ),
+            )]),
+            ..Default::default()
+        };
+        let repository = FakeRepository {
+            app_store: app_store(
+                upgraded,
+                AppleNotification {
+                    notification_type: "DID_CHANGE_RENEWAL_PREF",
+                    subtype: Some("UPGRADE"),
+                    transaction: subscription_period("3", 30),
+                },
+            ),
+            google_play: google_play(Play::default(), json!({})),
+        };
+        let details = repository
+            .parse_apple_notification("")
+            .await
+            .unwrap()
+            .details;
+        let NotificationDetails::SubscriptionExpiryChanged {
+            product_id,
+            details,
+            ..
+        } = details
+        else {
+            panic!("{details:?}");
+        };
+        assert_eq!(product_id.0, "premium");
+        assert_eq!(
+            details.type_specific_details.paid_period_id.as_deref(),
+            Some("3")
+        );
+    }
+
+    #[tokio::test]
+    async fn apple_refund_of_an_earlier_period_leaves_a_renewed_subscription_active() {
+        let refunded_period = transaction(
+            "Auto-Renewable Subscription",
+            "1",
+            json!({ "expiresDate": millis(-1), "revocationDate": millis(0) }),
+        );
+        let store = |status, latest: Value| AppStore {
+            subscriptions: HashMap::from([("1", (status, latest))]),
+            transactions: HashMap::from([("1", refunded_period.clone())]),
+            grace_period_expires: None,
+        };
+
+        let renewed = store(an::SubscriptionStatus::Active, subscription_period("2", 30));
+        assert!(matches!(
+            apple("REFUND", refunded_period.clone(), renewed)
+                .await
+                .unwrap(),
+            NotificationDetails::SubscriptionExpiryChanged { details, .. } if details.is_active
+        ));
+
+        let revoked = store(an::SubscriptionStatus::Revoked, refunded_period.clone());
+        assert!(matches!(
+            apple("REFUND", refunded_period.clone(), revoked)
+                .await
+                .unwrap(),
+            NotificationDetails::SubscriptionEnded {
+                reason: SubscriptionEndReason::Voided { is_refunded: true },
+                details,
+                ..
+            } if !details.is_active
+        ));
+    }
+
+    #[tokio::test]
     async fn apple_renewal_takes_the_expiry_from_the_store() {
         // The notification claims ten years; the store's latest period ends in 30 days.
         let reported = subscription_period("2", 3650);
@@ -1570,15 +1836,13 @@ mod tests {
         )
         .await
         .unwrap();
-        let NotificationDetails::SubscriptionExpiryChanged {
-            renewal_id,
-            details,
-            ..
-        } = details
-        else {
+        let NotificationDetails::SubscriptionExpiryChanged { details, .. } = details else {
             panic!("{details:?}");
         };
-        assert_eq!(renewal_id.as_deref(), Some("2"));
+        assert_eq!(
+            details.type_specific_details.paid_period_id.as_deref(),
+            Some("2")
+        );
         let expires_in = details.type_specific_details.expiration_time - Utc::now();
         assert!(expires_in < Duration::days(31), "{expires_in}");
 
@@ -1728,6 +1992,82 @@ mod tests {
         .await
         .unwrap();
         assert!(details.type_specific_details.expiration_time > Utc::now());
+    }
+
+    #[tokio::test]
+    async fn google_subscription_names_its_paid_period_and_the_purchase_it_replaced() {
+        let subscription = |state: &str, extra: Value| {
+            let mut play = play_subscription(state, 30);
+            let subscription = play.subscription.as_mut().unwrap();
+            subscription["lineItems"][0]["latestSuccessfulOrderId"] = json!("paid");
+            subscription
+                .as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            play
+        };
+        let verify_subscription = |play: Play| {
+            verify(
+                IapSubscriptionId("product".to_owned()),
+                play_purchase(),
+                AppStore::default(),
+                play,
+            )
+        };
+
+        // In a grace period the latest order is the unpaid one.
+        let in_grace = subscription(
+            "SUBSCRIPTION_STATE_IN_GRACE_PERIOD",
+            json!({ "latestOrderId": "unpaid", "linkedPurchaseToken": "old-token" }),
+        );
+        let details = verify_subscription(in_grace)
+            .await
+            .unwrap()
+            .type_specific_details;
+        assert_eq!(details.paid_period_id.as_deref(), Some("paid"));
+        assert!(matches!(
+            details.replaced_purchase_id,
+            Some(IapPurchaseId::GooglePlayPurchaseToken(token)) if token == "old-token"
+        ));
+
+        // Without the line item's order, the latest order counts only while
+        // nothing is owed.
+        for (state, paid_period_id) in [
+            ("SUBSCRIPTION_STATE_ACTIVE", Some("order")),
+            ("SUBSCRIPTION_STATE_IN_GRACE_PERIOD", None),
+        ] {
+            let mut play = play_subscription(state, 30);
+            play.subscription.as_mut().unwrap()["latestOrderId"] = json!("order");
+            let details = verify_subscription(play)
+                .await
+                .unwrap()
+                .type_specific_details;
+            assert_eq!(details.paid_period_id.as_deref(), paid_period_id, "{state}");
+            assert!(details.replaced_purchase_id.is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn google_subscription_without_access_is_not_active() {
+        for (state, expires_in_days, active) in [
+            ("SUBSCRIPTION_STATE_ACTIVE", 30, true),
+            ("SUBSCRIPTION_STATE_CANCELED", 30, true),
+            ("SUBSCRIPTION_STATE_IN_GRACE_PERIOD", 3, true),
+            ("SUBSCRIPTION_STATE_CANCELED", -1, false),
+            ("SUBSCRIPTION_STATE_PAUSED", 30, false),
+            ("SUBSCRIPTION_STATE_ON_HOLD", 30, false),
+            ("SUBSCRIPTION_STATE_EXPIRED", -1, false),
+            ("SUBSCRIPTION_STATE_PENDING", 30, false),
+        ] {
+            let result = verify(
+                IapSubscriptionId("product".to_owned()),
+                play_purchase(),
+                AppStore::default(),
+                play_subscription(state, expires_in_days),
+            )
+            .await;
+            assert_eq!(result.is_ok(), active, "{state} {expires_in_days}");
+        }
     }
 
     #[tokio::test]

@@ -463,3 +463,13 @@ pub enum SubscriptionStatus {
     /// The auto-renewable subscription is revoked.
     Revoked = 5,
 }
+
+impl SubscriptionStatus {
+    pub(crate) const ALL: [Self; 5] = [
+        Self::Active,
+        Self::Expired,
+        Self::BillingRetry,
+        Self::BillingGracePeriod,
+        Self::Revoked,
+    ];
+}

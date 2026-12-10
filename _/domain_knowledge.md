@@ -13,16 +13,25 @@
 - Apple marks consumables as consumed immediately; Google requires an
   explicit `consume` call.
 
-## Sandbox vs production
+## Subscriptions
 
-- Apple sets `is_sandbox` inside the JWS payload.
-- Google marks a test purchase in the API answer (`purchaseType`,
-  `testPurchase`).
-- `verify_and_get_details` accepts purchases made in a store's test mode
-  instead of rejecting them, because Apple's App Review team buys in test mode
-  against the production backend. It marks them with `is_sandbox` so that the
-  caller can decide what they unlock. Only testers the developer sets up, and
-  App Review, can make them.
+- The App Store keeps one purchase (the original transaction id) through
+  renewals, upgrades, downgrades and a new subscription after the old one
+  lapsed; every paid period is a transaction of its own. An earlier
+  transaction stays unrevoked and unexpired-looking after an upgrade, so a
+  subscription is read through its status (`GetAllSubscriptionStatuses`),
+  never through the transaction the caller holds.
+- Google Play keeps the purchase token through renewals, but issues a new one
+  for an upgrade, a downgrade or a re-signup before the subscription lapsed.
+  The new purchase names the old token (`linkedPurchaseToken`, reported as
+  `SubscriptionDetails::replaced_purchase_id`), and the old token then
+  unlocks nothing. A new subscription after a lapse has no such link.
+- Google's `latestOrderId` names the latest order whether or not it was paid,
+  such as the unpaid one of a grace period, and the API reference no longer
+  lists it. `lineItems[].latestSuccessfulOrderId` names the last paid one.
+- Access lasts through a billing grace period and through the rest of a
+  cancelled period. It ends in Apple's billing retry and in Google's on-hold
+  and paused states.
 
 ## Prices
 
