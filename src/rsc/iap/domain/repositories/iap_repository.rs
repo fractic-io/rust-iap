@@ -1,5 +1,7 @@
 use async_trait::async_trait;
-use fractic_server_error::{define_internal_error, define_sensitive_error, ServerError};
+use fractic_server_error::{
+    define_critical_error, define_internal_error, define_sensitive_error, ServerError,
+};
 
 use crate::internal::{
     rsc::iap::data::repositories_impl::iap_repository_impl::IapRepositoryImpl,
@@ -26,6 +28,11 @@ define_sensitive_error!(
     PurchaseOfAnotherProduct,
     "The purchase is not of the requested product: {details}.",
     { details: &str }
+);
+define_critical_error!(
+    NoDetailsForProductType,
+    "A {purchase} has no {product_type} details.",
+    { purchase: &str, product_type: &str }
 );
 define_internal_error!(
     StoreNotConfigured,
@@ -113,9 +120,9 @@ pub trait TypedProductId: IapProductId {
     fn details_of(purchase: &impl StorePurchase) -> Result<Self::DetailsType, ServerError>;
 }
 
-/// A purchase as one store reports it. It gives the details of each product
-/// type, and is asked only for those of the type the caller's product id
-/// names.
+/// A purchase as one store reports it. Asked for the details of a product type
+/// its kind of purchase cannot have, such as the consumable details of a Google
+/// Play subscription purchase, it returns `NoDetailsForProductType`.
 pub trait StorePurchase {
     fn non_consumable_details(&self) -> Result<NonConsumableDetails, ServerError>;
     fn consumable_details(&self) -> Result<ConsumableDetails, ServerError>;

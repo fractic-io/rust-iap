@@ -30,8 +30,8 @@ use crate::internal::{
     },
     rsc::iap::domain::repositories::iap_repository::{
         AppStoreServerApiInvalidResponse, GoogleCloudRtdnNotificationParseError,
-        GooglePlayDeveloperApiInvalidResponse, NotActive, NotificationNotConfirmedByStore,
-        PurchaseOfAnotherProduct, StoreNotConfigured,
+        GooglePlayDeveloperApiInvalidResponse, NoDetailsForProductType, NotActive,
+        NotificationNotConfirmedByStore, PurchaseOfAnotherProduct, StoreNotConfigured,
     },
     rsc::iap::domain::{
         entities::{
@@ -496,17 +496,26 @@ impl StorePurchase for gp::ProductPurchaseModel {
     }
 
     fn subscription_details(&self) -> Result<SubscriptionDetails, ServerError> {
-        unreachable!()
+        Err(NoDetailsForProductType::new(
+            "Google Play product purchase",
+            "subscription",
+        ))
     }
 }
 
 impl StorePurchase for gs::SubscriptionPurchaseV2Model {
     fn non_consumable_details(&self) -> Result<NonConsumableDetails, ServerError> {
-        unreachable!()
+        Err(NoDetailsForProductType::new(
+            "Google Play subscription purchase",
+            "non-consumable",
+        ))
     }
 
     fn consumable_details(&self) -> Result<ConsumableDetails, ServerError> {
-        unreachable!()
+        Err(NoDetailsForProductType::new(
+            "Google Play subscription purchase",
+            "consumable",
+        ))
     }
 
     fn subscription_details(&self) -> Result<SubscriptionDetails, ServerError> {
