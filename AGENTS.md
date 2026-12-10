@@ -2,7 +2,7 @@
 
 Stateless in-app-purchase verification for Apple (App Store Server API and
 server notifications, JWS) and Google (Play Developer API, RTDN
-notifications). `IapUtil` is the only public touchpoint and returns domain
+notifications). `IapUtil` is the only entry point and returns domain
 `IapDetails` / `IapUpdateNotification`; vendor structs never leave the
 crate. `IapConfig` (`cfg/config.rs`) holds one optional config per store, and a
 call that needs a store left out fails with `StoreNotConfigured`. Each store
@@ -11,6 +11,11 @@ tokens come from workload identity federation with the process's AWS identity
 (`google_workload_identity_datasource`), never from a key; both stores' API
 tokens are cached and renewed by `TokenCache` (`rsc/iap/data/+.rs`).
 
+- `src/hdr/mod.rs` is the public interface: it lists every name a client can
+  import, and `lib.rs` re-exports it at the crate root. Code can move behind
+  it freely; a name added, renamed or removed there changes the interface.
+- `README.md` is also the crate's rustdoc front page, and its examples run
+  as doctests.
 - A new platform is a datasource module implementing the HTTP contract,
   `StorePurchase` for its purchase models, domain entities if new concepts
   arise, and a thin adapter in `IapRepositoryImpl`; `IapUtil` stays stable.

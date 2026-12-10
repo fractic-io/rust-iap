@@ -37,5 +37,6 @@ x509-parser = "^0.18.0"
 or_fun_call = "warn"
 
 [dev-dependencies]
+fractic-aws-secrets = { version = "0.2.0-beta.1", git = "https://github.com/fractic-io/rust-aws-secrets.git" }
 tokio = { version = "^1", features = ["macros", "rt"] }
 wiremock = "^0.6.2"
