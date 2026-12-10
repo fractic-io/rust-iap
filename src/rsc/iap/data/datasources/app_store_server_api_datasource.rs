@@ -3,7 +3,7 @@ use chrono::{TimeDelta, Utc};
 use fractic_server_error::ServerError;
 use jsonwebtoken::{Algorithm, EncodingKey, Header};
 use reqwest::{header::AUTHORIZATION, Method, StatusCode};
-use serde::{de::DeserializeOwned, Serialize};
+use serde::{de::DeserializeOwned, Deserialize, Serialize};
 
 use crate::internal::{
     rsc::iap::data::{
@@ -150,7 +150,7 @@ impl AppStoreServerApiDatasource for AppStoreServerApiDatasourceImpl {
             .ok_or_else(|| {
                 AppStoreServerApiError::new(
                     "RequestTestNotification",
-                    "callout returned with 404 Not Found status code",
+                    "the App Store answered that it has no such purchase",
                 )
             })?
             .test_notification_token)
@@ -253,9 +253,9 @@ impl AppStoreServerApiDatasourceImpl {
         }
     }
 
-    /// `None` when the App Store answers that it has nothing under `url`
-    /// (404), which for a purchase made in the other environment is the
-    /// expected answer and so no error.
+    /// `None` when the App Store answers that it has no such purchase (see
+    /// `says_no_such_purchase`), which for a purchase made in the other
+    /// environment is the expected answer and so no error.
     async fn callout<T: DeserializeOwned>(
         &self,
         url: &str,
@@ -272,14 +272,16 @@ impl AppStoreServerApiDatasourceImpl {
                 AppStoreServerApiError::with_debug(function_name, "callout failed to send", &e)
             })?;
 
-        if response.status() == StatusCode::NOT_FOUND {
-            return Ok(None);
-        }
-        if !response.status().is_success() {
+        let status = response.status();
+        if !status.is_success() {
+            let body = response.text().await.unwrap_or_default();
+            if says_no_such_purchase(status, &body) {
+                return Ok(None);
+            }
             return Err(AppStoreServerApiError::with_debug(
                 function_name,
-                &format!("callout returned with {} status code", response.status()),
-                &response.text().await.unwrap_or_default(),
+                &format!("callout returned with {status} status code"),
+                &body,
             ));
         }
 
@@ -291,6 +293,26 @@ impl AppStoreServerApiDatasourceImpl {
             )
         })
     }
+}
+
+// Helpers.
+// ----------------------------------------------------------------------------
+
+/// Whether an error answer says that the App Store has no such transaction,
+/// as opposed to a request it could not serve. Only the first lets a caller
+/// refuse the purchase. Apple answers both with 404 and tells them apart by
+/// `errorCode`: `TransactionIdNotFoundError` (4040010) and
+/// `OriginalTransactionIdNotFoundError` (4040005) are about the purchase,
+/// while an unknown app or account, or a retryable failure, is not.
+fn says_no_such_purchase(status: StatusCode, body: &str) -> bool {
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct ErrorBody {
+        error_code: i64,
+    }
+    status == StatusCode::NOT_FOUND
+        && serde_json::from_str::<ErrorBody>(body)
+            .is_ok_and(|body| matches!(body.error_code, 4040005 | 4040010))
 }
 
 // Tests.
@@ -312,6 +334,29 @@ mod tests {
     fn api_key() -> PKey<Private> {
         let group = EcGroup::from_curve_name(Nid::X9_62_PRIME256V1).unwrap();
         PKey::from_ec_key(EcKey::generate(&group).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn test_only_answers_about_the_purchase_say_that_it_does_not_exist() {
+        let says = |code: i64| {
+            says_no_such_purchase(
+                StatusCode::NOT_FOUND,
+                &format!(r#"{{"errorCode": {code}, "errorMessage": "m"}}"#),
+            )
+        };
+        assert!(says(4040010));
+        assert!(says(4040005));
+
+        // An unknown account or app, a retryable failure, a 404 without
+        // Apple's error body, and another status.
+        for code in [4040001, 4040002, 4040003, 4040004, 4040006] {
+            assert!(!says(code), "{code}");
+        }
+        assert!(!says_no_such_purchase(StatusCode::NOT_FOUND, "not JSON"));
+        assert!(!says_no_such_purchase(
+            StatusCode::BAD_REQUEST,
+            r#"{"errorCode": 4040010}"#
+        ));
     }
 
     fn datasource(api_key: &PKey<Private>) -> AppStoreServerApiDatasourceImpl {
