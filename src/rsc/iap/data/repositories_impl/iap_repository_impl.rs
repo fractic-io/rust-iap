@@ -1084,7 +1084,7 @@ async fn app_store_subscription<T: AppStoreServerApiDatasource>(
     reported: &at::JwsTransactionDecodedPayloadModel,
     expected: &[an::SubscriptionStatus],
 ) -> Result<at::JwsTransactionDecodedPayloadModel, ServerError> {
-    let (status, mut latest, renewal_info) = app_store_server_api_datasource
+    let (status, mut latest, grace_period_expires) = app_store_server_api_datasource
         .get_subscription_status(&reported.original_transaction_id)
         .await?;
     if !expected.contains(&status) {
@@ -1095,9 +1095,7 @@ async fn app_store_subscription<T: AppStoreServerApiDatasource>(
     let now = chrono::Utc::now();
     latest.expires_date = match status {
         an::SubscriptionStatus::Active => latest.expires_date,
-        an::SubscriptionStatus::BillingGracePeriod => renewal_info
-            .and_then(|renewal_info| renewal_info.grace_period_expires_date)
-            .or(latest.expires_date),
+        an::SubscriptionStatus::BillingGracePeriod => grace_period_expires.or(latest.expires_date),
         an::SubscriptionStatus::Expired
         | an::SubscriptionStatus::BillingRetry
         | an::SubscriptionStatus::Revoked => latest.expires_date.map(|expiry| expiry.min(now)),
@@ -1215,18 +1213,10 @@ mod tests {
             original_transaction_id: &str,
         ) -> Result<AppStoreSubscription, ServerError> {
             let (status, latest) = &self.subscriptions[original_transaction_id];
-            let renewal_info = self.grace_period_expires.map(|grace_period_expires| {
-                parsed(&json!({
-                    "autoRenewProductId": "product",
-                    "autoRenewStatus": 1,
-                    "environment": "Production",
-                    "gracePeriodExpiresDate": grace_period_expires,
-                    "isInBillingRetryPeriod": true,
-                    "productId": "product",
-                    "signedDate": Utc::now().timestamp_millis(),
-                }))
-            });
-            Ok((*status, parsed(latest), renewal_info))
+            let grace_period_expires = self
+                .grace_period_expires
+                .and_then(chrono::DateTime::from_timestamp_millis);
+            Ok((*status, parsed(latest), grace_period_expires))
         }
 
         async fn request_test_notification(&self, _sandbox: bool) -> Result<String, ServerError> {

@@ -42,7 +42,8 @@ impl IapUtil {
     /// such purchase, `PurchaseOfAnotherProduct` when the purchase is not of
     /// `product_id` in this application, and `NotActive` when it unlocks
     /// nothing now (see `IapDetails::is_active`). Any other error means the
-    /// store could not be asked, which says nothing about the purchase.
+    /// store could not be asked, which says nothing about the purchase, and
+    /// none of those answers as unauthorized.
     ///
     /// A subscription is reported as it stands now, whichever of its
     /// transactions `purchase_id` names: `product_id` is checked against the
