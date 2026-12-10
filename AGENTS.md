@@ -14,11 +14,11 @@ tokens are cached and renewed by `TokenCache` (`rsc/iap/data/+.rs`).
 - A new platform is a datasource module implementing the HTTP contract,
   extensions to `TypedProductId` and the domain entities if new concepts
   arise, and a thin adapter in `IapRepositoryImpl`; `IapUtil` stays stable.
-- Security-sensitive: verify signatures with the embedded trust root
-  (`res/trust/`, Apple Root CA G3, checked in `data/processors/apple_jws.rs`)
-  and the Google JWK set; never log tokens or receipts; secrets are never
-  written to disk. Purchase history is the caller's business, not this
-  crate's.
+- Security-sensitive. `data/processors/apple_jws.rs` checks Apple's JWS
+  chains against the one certificate in `res/trust/` (Apple Root CA G3), and
+  Google's notifications are checked against the Google JWK set. Never log
+  tokens or receipts, and never write secrets to disk. Purchase history is the
+  caller's business, not this crate's.
 
 ## Docs
 
