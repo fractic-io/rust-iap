@@ -814,7 +814,6 @@ impl NotificationDetails {
                 .clone(),
         );
         let purchase_id = IapPurchaseId::GooglePlayPurchaseToken(notification.purchase_token);
-        let (entitled, ended) = (api_data.is_entitled(), api_data.is_ended());
         let confirm = |confirmed: bool| {
             if confirmed {
                 Ok(())
@@ -825,17 +824,6 @@ impl NotificationDetails {
                 )))
             }
         };
-        match notification.notification_type {
-            gn::SubscriptionNotificationType::SubscriptionRenewed
-            | gn::SubscriptionNotificationType::SubscriptionRecovered
-            | gn::SubscriptionNotificationType::SubscriptionInGracePeriod
-            | gn::SubscriptionNotificationType::SubscriptionDeferred => confirm(entitled)?,
-            gn::SubscriptionNotificationType::SubscriptionExpired
-            | gn::SubscriptionNotificationType::SubscriptionRevoked
-            | gn::SubscriptionNotificationType::SubscriptionPaused
-            | gn::SubscriptionNotificationType::SubscriptionOnHold => confirm(ended)?,
-            _ => {}
-        }
         Ok(match notification.notification_type {
             gn::SubscriptionNotificationType::SubscriptionPurchased => {
                 NotificationDetails::SubscriptionStarted {
@@ -854,6 +842,7 @@ impl NotificationDetails {
             | gn::SubscriptionNotificationType::SubscriptionRecovered
             | gn::SubscriptionNotificationType::SubscriptionInGracePeriod
             | gn::SubscriptionNotificationType::SubscriptionDeferred => {
+                confirm(api_data.is_entitled())?;
                 NotificationDetails::SubscriptionExpiryChanged {
                     application_id,
                     product_id,
@@ -870,6 +859,7 @@ impl NotificationDetails {
             | gn::SubscriptionNotificationType::SubscriptionRevoked
             | gn::SubscriptionNotificationType::SubscriptionPaused
             | gn::SubscriptionNotificationType::SubscriptionOnHold => {
+                confirm(api_data.is_ended())?;
                 let reason = if notification.notification_type
                     == gn::SubscriptionNotificationType::SubscriptionPaused
                 {
