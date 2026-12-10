@@ -814,7 +814,6 @@ impl NotificationDetails {
                 .clone(),
         );
         let purchase_id = IapPurchaseId::GooglePlayPurchaseToken(notification.purchase_token);
-        let (entitled, ended) = (api_data.is_entitled(), api_data.is_ended());
         let confirm = |confirmed: bool| {
             if confirmed {
                 Ok(())
@@ -825,17 +824,6 @@ impl NotificationDetails {
                 )))
             }
         };
-        match notification.notification_type {
-            gn::SubscriptionNotificationType::SubscriptionRenewed
-            | gn::SubscriptionNotificationType::SubscriptionRecovered
-            | gn::SubscriptionNotificationType::SubscriptionInGracePeriod
-            | gn::SubscriptionNotificationType::SubscriptionDeferred => confirm(entitled)?,
-            gn::SubscriptionNotificationType::SubscriptionExpired
-            | gn::SubscriptionNotificationType::SubscriptionRevoked
-            | gn::SubscriptionNotificationType::SubscriptionPaused
-            | gn::SubscriptionNotificationType::SubscriptionOnHold => confirm(ended)?,
-            _ => {}
-        }
         Ok(match notification.notification_type {
             gn::SubscriptionNotificationType::SubscriptionPurchased => {
                 NotificationDetails::SubscriptionStarted {
@@ -854,6 +842,7 @@ impl NotificationDetails {
             | gn::SubscriptionNotificationType::SubscriptionRecovered
             | gn::SubscriptionNotificationType::SubscriptionInGracePeriod
             | gn::SubscriptionNotificationType::SubscriptionDeferred => {
+                confirm(api_data.is_entitled())?;
                 NotificationDetails::SubscriptionExpiryChanged {
                     application_id,
                     product_id,
@@ -870,34 +859,19 @@ impl NotificationDetails {
             | gn::SubscriptionNotificationType::SubscriptionRevoked
             | gn::SubscriptionNotificationType::SubscriptionPaused
             | gn::SubscriptionNotificationType::SubscriptionOnHold => {
+                confirm(api_data.is_ended())?;
+                let cancellation = api_data.canceled_state_context.as_ref();
                 let reason = if notification.notification_type
                     == gn::SubscriptionNotificationType::SubscriptionPaused
                 {
                     SubscriptionEndReason::Paused
-                } else if api_data
-                    .canceled_state_context
-                    .as_ref()
-                    .map(|csc| csc.system_initiated_cancellation.is_some())
-                    .unwrap_or(false)
-                {
+                } else if cancellation.is_some_and(|c| c.system_initiated_cancellation.is_some()) {
                     SubscriptionEndReason::FailedToRenew
-                } else if api_data
-                    .canceled_state_context
-                    .as_ref()
-                    .map(|csc| csc.user_initiated_cancellation.is_some())
-                    .unwrap_or(false)
+                } else if let Some(user) =
+                    cancellation.and_then(|c| c.user_initiated_cancellation.as_ref())
                 {
                     SubscriptionEndReason::Cancelled {
-                        details: Some(format!(
-                            "{:?}",
-                            api_data
-                                .canceled_state_context
-                                .as_ref()
-                                .unwrap()
-                                .user_initiated_cancellation
-                                .as_ref()
-                                .unwrap()
-                        )),
+                        details: Some(format!("{user:?}")),
                     }
                 } else {
                     SubscriptionEndReason::Unknown
