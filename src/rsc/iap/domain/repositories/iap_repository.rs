@@ -1,18 +1,18 @@
 use async_trait::async_trait;
-use fractic_server_error::{define_internal_error, define_sensitive_error, ServerError};
+use fractic_server_error::{
+    define_critical_error, define_internal_error, define_sensitive_error, ServerError,
+};
 
 use crate::internal::{
-    rsc::iap::data::models::{
-        app_store_server_api::jws_transaction_decoded_payload_model::JwsTransactionDecodedPayloadModel,
-        google_play_developer_api::{
-            product_purchase_model::ProductPurchaseModel,
-            subscription_purchase_v2_model::SubscriptionPurchaseV2Model,
-        },
-    },
     rsc::iap::data::repositories_impl::iap_repository_impl::IapRepositoryImpl,
     rsc::iap::domain::entities::{
-        iap_details::{IapDetails, IapTypeSpecificDetails},
-        iap_product_id::{private::IapProductId, IapConsumableId},
+        iap_details::{
+            ConsumableDetails, IapDetails, IapTypeSpecificDetails, NonConsumableDetails,
+            SubscriptionDetails,
+        },
+        iap_product_id::{
+            private::IapProductId, IapConsumableId, IapNonConsumableId, IapSubscriptionId,
+        },
         iap_purchase_id::IapPurchaseId,
         iap_update_notification::IapUpdateNotification,
     },
@@ -28,6 +28,11 @@ define_sensitive_error!(
     PurchaseOfAnotherProduct,
     "The purchase is not of the requested product: {details}.",
     { details: &str }
+);
+define_critical_error!(
+    NoDetailsForProductType,
+    "A {purchase} has no {product_type} details.",
+    { purchase: &str, product_type: &str }
 );
 define_internal_error!(
     StoreNotConfigured,
@@ -108,20 +113,44 @@ define_sensitive_error!(
     { details: &str }
 );
 
+/// A product id, which says what details a purchase of the product has.
 pub trait TypedProductId: IapProductId {
     type DetailsType: IapTypeSpecificDetails;
 
-    fn extract_details_from_apple_transaction(
-        m: &JwsTransactionDecodedPayloadModel,
-    ) -> Result<Self::DetailsType, ServerError>;
+    fn details_of(purchase: &impl StorePurchase) -> Result<Self::DetailsType, ServerError>;
+}
 
-    fn extract_details_from_google_product_purchase(
-        m: &ProductPurchaseModel,
-    ) -> Result<Self::DetailsType, ServerError>;
+/// A purchase as one store reports it. Asked for the details of a product type
+/// its kind of purchase cannot have, such as the consumable details of a Google
+/// Play subscription purchase, it returns `NoDetailsForProductType`.
+pub trait StorePurchase {
+    fn non_consumable_details(&self) -> Result<NonConsumableDetails, ServerError>;
+    fn consumable_details(&self) -> Result<ConsumableDetails, ServerError>;
+    fn subscription_details(&self) -> Result<SubscriptionDetails, ServerError>;
+}
 
-    fn extract_details_from_google_subscription_purchase(
-        m: &SubscriptionPurchaseV2Model,
-    ) -> Result<Self::DetailsType, ServerError>;
+impl TypedProductId for IapNonConsumableId {
+    type DetailsType = NonConsumableDetails;
+
+    fn details_of(purchase: &impl StorePurchase) -> Result<Self::DetailsType, ServerError> {
+        purchase.non_consumable_details()
+    }
+}
+
+impl TypedProductId for IapConsumableId {
+    type DetailsType = ConsumableDetails;
+
+    fn details_of(purchase: &impl StorePurchase) -> Result<Self::DetailsType, ServerError> {
+        purchase.consumable_details()
+    }
+}
+
+impl TypedProductId for IapSubscriptionId {
+    type DetailsType = SubscriptionDetails;
+
+    fn details_of(purchase: &impl StorePurchase) -> Result<Self::DetailsType, ServerError> {
+        purchase.subscription_details()
+    }
 }
 
 #[async_trait]
