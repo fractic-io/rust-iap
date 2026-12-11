@@ -9,6 +9,7 @@ repository = "https://github.com/fractic-io/rust-iap"
 readme = "README.md"
 keywords = ["iap", "app-store", "google-play", "in-app-purchase"]
 categories = ["api-bindings"]
+exclude = ["/AGENTS.md", "/CLAUDE.md", "/_"]
 
 [dependencies]
 async-trait = "^0.1.83"
