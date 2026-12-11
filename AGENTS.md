@@ -11,11 +11,9 @@ tokens come from workload identity federation with the process's AWS identity
 (`google_workload_identity_datasource`), never from a key; both stores' API
 tokens are cached and renewed by `TokenCache` (`rsc/iap/data/+.rs`).
 
-- `src/hdr/mod.rs` is the public interface: it lists every name a client can
-  import, and `lib.rs` re-exports it at the crate root. Code can move behind
-  it freely; a name added, renamed or removed there changes the interface.
-- `README.md` is also the crate's rustdoc front page, and its examples run
-  as doctests.
+- `src/hdr/mod.rs` is the public interface: it names every export, and
+  clients import them from the crate root. `README.md` is also the rustdoc
+  front page, so `cargo test` compiles its examples.
 - A new platform is a datasource module implementing the HTTP contract,
   `StorePurchase` for its purchase models, domain entities if new concepts
   arise, and a thin adapter in `IapRepositoryImpl`; `IapUtil` stays stable.
