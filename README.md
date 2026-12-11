@@ -1,21 +1,18 @@
 # fractic-iap
 
-Stateless helper for:
+Verifies App Store and Google Play purchases (consumable, non-consumable and
+subscription) with the stores' APIs, and parses their server notifications
+(refunds, cancellations, expiry changes) into one set of types. The crate
+keeps no record of purchases: storing them is up to the caller.
 
-* Verifying Apple App Store & Google Play purchases (consumable, non-consumable, subscription).
-* Parsing server-to-server update notifications (refunds, cancellations, expiry changes, …).
+## Use
 
-The crate is transport-agnostic and does not persist anything – bring your own database / message bus.
-
----
-
-## Configuration
-
-`IapUtil` is built from the settings of each store the app sells on. A store
-left out is `None`, and a call that needs it fails with `StoreNotConfigured`.
-
-```rust
-use fractic_iap::{util::IapUtil, AppStoreConfig, GooglePlayConfig, IapConfig};
+```rust,no_run
+# async fn example() -> Result<(), fractic_server_error::ServerError> {
+use fractic_iap::{
+    AppStoreConfig, GooglePlayConfig, IapConfig, IapDetails, IapNonConsumableId, IapPurchaseId,
+    IapUtil, NonConsumableDetails,
+};
 
 let iap = IapUtil::new(IapConfig {
     app_store: Some(AppStoreConfig {
@@ -32,15 +29,71 @@ let iap = IapUtil::new(IapConfig {
     }),
 })
 .await?;
+
+let details: IapDetails<NonConsumableDetails> = iap
+    .verify_and_get_details(
+        IapNonConsumableId("product_sku".into()),
+        IapPurchaseId::AppStoreTransactionId("tx_id".into()),
+        /* include_price_info */ true,
+    )
+    .await?;
+# Ok(())
+# }
 ```
 
-With [fractic-context](https://github.com/fractic-io/rust-context), each store
-has a view whose values its config is built from, so that an app's context
-declares only the stores it sells on:
+`IapUtil` is built from the settings of each store the application sells on.
+A store left out is `None`, and a call that needs it fails with
+`StoreNotConfigured`.
 
-```rust
+The type of the product id (`IapConsumableId`, `IapNonConsumableId`,
+`IapSubscriptionId`) decides which details `verify_and_get_details` returns.
+The call fails with `PurchaseNotFound`, `PurchaseOfAnotherProduct` or
+`NotActive` when the store refuses the purchase, and with another error when
+the store could not be asked. A purchase made in a store's test environment
+is verified like any other and reported with `is_sandbox`.
+
+### Notifications
+
+```rust,no_run
+# async fn example(
+#     iap: &fractic_iap::IapUtil,
+#     authorization_header: &str,
+#     body: &str,
+# ) -> Result<(), fractic_server_error::ServerError> {
+use fractic_iap::NotificationDetails;
+
+let notification = iap.parse_google_notification(authorization_header, body).await?;
+if let NotificationDetails::SubscriptionEnded { purchase_id, .. } = notification.details {
+    // Withdraw what the subscription `purchase_id` unlocked.
+}
+# Ok(())
+# }
+```
+
+`parse_apple_notification` takes the body of an App Store Server Notification
+(version 2). `parse_google_notification` takes the `Authorization` header and
+the body of the Pub/Sub push request that delivers a real-time developer
+notification.
+
+Both check the signature and then read the purchase from the store's API, so
+what a notification reports is the store's own record. When that record does
+not show the reported change, the call fails with
+`NotificationNotConfirmedByStore`. A genuine notification can arrive before
+the store's record has changed, and the store sends it again only when the
+caller answers the request with an error.
+
+A change that affects neither whether a purchase is valid nor when it
+expires, such as a price change, is reported as `NotificationDetails::Other`.
+
+### Configuration from a context
+
+With [fractic-context](https://github.com/fractic-io/rust-context), each store
+has a view whose values its config is built from, so that an application's
+context declares only the stores it sells on:
+
+```rust,no_run
 use fractic_context::define_ctx;
-use fractic_iap::{util::IapUtil, AppStoreConfig, GooglePlayConfig, IapConfig};
+use fractic_iap::{AppStoreConfig, GooglePlayConfig, IapConfig, IapUtil};
 
 define_ctx! {
     name: Ctx,
@@ -62,6 +115,7 @@ define_ctx! {
     }
 }
 
+# async fn example() -> Result<(), fractic_server_error::ServerError> {
 let ctx = Ctx::init().await?;
 let iap = IapUtil::new(IapConfig {
     app_store: Some(AppStoreConfig::from_ctx(&*ctx, "com.example.app")),
@@ -72,25 +126,12 @@ let iap = IapUtil::new(IapConfig {
     )),
 })
 .await?;
+# Ok(())
+# }
+# fn main() {}
 ```
 
-## Use
-
-```rust
-use fractic_iap::entities::{IapDetails, IapNonConsumableId, IapPurchaseId, NonConsumableDetails};
-
-let details: IapDetails<NonConsumableDetails> = iap
-    .verify_and_get_details(
-        IapNonConsumableId("product_sku".into()),
-        IapPurchaseId::AppStoreTransactionId("tx_id".into()),
-        /* include_price_info */ true,
-    )
-    .await?;
-```
-
----
-
-## Google credentials
+### Google credentials
 
 The crate calls the Google Play Developer API as a service account, and holds
 no key for it. It proves to Google which AWS identity the process runs as,
@@ -101,22 +142,18 @@ from the default AWS credential chain, which in a Lambda function is its
 execution role, and the AWS region must be set in the environment. On the
 Google side this takes:
 
-* A workload identity pool with an AWS provider for the AWS account. Its full
+- A workload identity pool with an AWS provider for the AWS account. Its full
   resource name is the audience
   (`//iam.googleapis.com/projects/<number>/locations/global/workloadIdentityPools/<pool>/providers/<provider>`).
-* An attribute mapping whose `google.subject` stays within Google's 127 bytes.
+- An attribute mapping whose `google.subject` stays within Google's 127 bytes.
   The default maps the whole assumed-role ARN, which is longer than that for
   a typical Lambda role; `assertion.arn.extract('assumed-role/{role}/')` maps
   the role name alone.
-* `roles/iam.workloadIdentityUser` on the service account for the pool's
+- `roles/iam.workloadIdentityUser` on the service account for the pool's
   identities, the IAM Service Account Credentials API enabled, and the service
   account invited to the Play Console.
 
----
+## Status
 
-### Feature status
-
-* ✅ Purchase verification for Apple / Google (all product types).
-* ✅ Server-to-server notifications parsing (most events).
-* ⬜ Subscription tier change events (Apple only).
-* ⬜ Subscription price change events.
+Beta. The interface is the crate root: every public name is imported as
+`fractic_iap::<Name>`. It can still change between versions.
